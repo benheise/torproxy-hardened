@@ -146,7 +146,8 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 |---|---|---|
 | Lint | hadolint, shellcheck, healthcheck `go vet`/tests, actionlint, zizmor (pedantic) | same |
 | Resolve and verify base images | resolve the four Chainguard bases to digests, verify Chainguard's signatures | same |
-| Build (amd64 and arm64 × default and bridges, native runners) | build, smoke test, scan, SBOM policy, gate; nothing pushed | fresh build pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
+| Build (amd64 and arm64 × default and bridges, native runners) | build, scan, SBOM policy, gate; the image goes to the smoke job as an artifact, nothing is pushed | fresh build pushed **by digest only**, then pulled back, scanned and gated as pushed |
+| Smoke (same matrix) | live Tor bootstrap with the image as built | live Tor bootstrap with the pushed digest |
 | Publish (per variant) | — | index, sign, attest, verify, then move the variant's tags |
 
 The smoke test (`ci/smoke-test.sh`) runs the image read-only with no capabilities and the same memory, CPU and OOM settings as the stack, checks the memory quota, the user, stop signal, missing shell, version label, SOCKS5 handshake, clean stop, restart and the lyrebird launch for bridges. In CI (`REQUIRE_TOR=1`) it also waits for a real Tor bootstrap and requires `IsTor: true` both from the in-container healthcheck and from a host client over `socks5h`. The host client gets three tries, each with a new SOCKS username so Arti builds a fresh circuit: one bad exit is not an image defect, but a broken image fails every try.
@@ -209,10 +210,10 @@ This checks the keyless signature on the index and each platform, the SBOM, vuln
 - The first publish creates a private GHCR package. Make it public in the package settings if you want anonymous pulls. It links to the repository through the `org.opencontainers.image.source` label.
 - `ubuntu-24.04-arm` runners are free on public repositories. On private repositories they have 2 vCPUs and use the plan's included Actions minutes.
 - Code scanning needs a public repository or GitHub Advanced Security. Without it the SARIF upload is skipped, and the SARIF is still in the artifact.
-- Require the `Lint`, `Resolve and verify base images`, `Build amd64`, `Build arm64`, `Build amd64 (bridges)` and `Build arm64 (bridges)` checks in branch protection for `main`.
+- Require the `Lint`, `Resolve and verify base images`, `Build …` and `Smoke …` checks (four of each: amd64, arm64, and their `(bridges)` variants) in branch protection for `main`.
 - GitHub disables scheduled workflows after 60 days without repository activity. Re-enable the workflow from the Actions tab if that happens.
 - On `main`, each build pushes platform images by digest before testing them. A run that fails the smoke test or gate leaves those untagged, unsigned digests in GHCR. Nothing references them; a GHCR retention policy or cleanup action can remove untagged versions.
-- Harden-Runner runs in `audit` mode. After a few runs, its insights list the endpoints the jobs reach, and you can switch to `egress-policy: block` with those as `allowed-endpoints`.
+- Harden-Runner runs in `block` mode for every job except the smoke test: each job lists the endpoints it may reach in `allowed-endpoints`, and any other connection fails. The smoke test stays in `audit` mode because a live Tor bootstrap connects to relays on arbitrary addresses and ports; that's why it is a separate job with only read permissions. If a job fails on a blocked endpoint, the Harden-Runner summary names it.
 
 ### Running the CI steps locally
 

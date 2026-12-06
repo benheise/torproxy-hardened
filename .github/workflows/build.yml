@@ -30,6 +30,14 @@ on:
 
 permissions: {}
 
+# Harden-Runner blocks outbound connections except to each job's listed
+# endpoints, so a compromised action, build tool or dependency can't send
+# secrets or the build somewhere else. The smoke-test job is the exception
+# (audit only): a live Tor bootstrap connects to relays on arbitrary
+# addresses and ports. When a job fails on a blocked endpoint, the
+# Harden-Runner summary names it; add it here only if the job legitimately
+# needs it.
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -51,7 +59,19 @@ jobs:
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            cgr.dev:443
+            *.r2.cloudflarestorage.com:443
+            proxy.golang.org:443
+            sum.golang.org:443
+            storage.googleapis.com:443
+            pypi.org:443
+            files.pythonhosted.org:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,7 +110,18 @@ jobs:
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            cgr.dev:443
+            *.r2.cloudflarestorage.com:443
+            tuf-repo-cdn.sigstore.dev:443
+            rekor.sigstore.dev:443
+            fulcio.sigstore.dev:443
+            timestamp.sigstore.dev:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,7 +170,28 @@ jobs:
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            uploads.github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            cgr.dev:443
+            *.r2.cloudflarestorage.com:443
+            apk.cgr.dev:443
+            index.crates.io:443
+            static.crates.io:443
+            proxy.golang.org:443
+            sum.golang.org:443
+            storage.googleapis.com:443
+            vuln.go.dev:443
+            mirror.gcr.io:443
+            check.trivy.dev:443
+            grype.anchore.io:443
+            toolbox.anchore.io:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,7 +203,11 @@ jobs:
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           echo "epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
 
+      # BuildKit from Google's Docker Hub mirror: Docker Hub's blob CDN hosts
+      # vary by region, which an egress allow-list can't follow.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Log in to GHCR
         if: env.PUBLISH == 'true'
@@ -219,11 +275,21 @@ jobs:
             echo "ref=torproxy:ci" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Smoke test (live Tor bootstrap)
-        env:
-          REF: ${{ steps.under-test.outputs.ref }}
-          REQUIRE_TOR: "1"
-        run: ci/smoke-test.sh "$REF"
+      # The live-Tor smoke test runs in its own job (below), which can't be
+      # egress-restricted. Pull requests hand it the image as an artifact; on
+      # main it pulls the pushed digest.
+      - name: Save the image for the smoke test (pull request)
+        if: env.PUBLISH != 'true'
+        run: docker save torproxy:ci | gzip -1 > image.tar.gz
+
+      - name: Upload the image for the smoke test (pull request)
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.variant }}-${{ matrix.arch }}
+          path: image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Scan
         id: scan
@@ -329,9 +395,75 @@ jobs:
             echo "::warning::Fixable HIGH/CRITICAL findings remain (also in the published image); see the job summary."
           fi
 
+  # Live Tor bootstrap through the image exactly as built (pull request) or
+  # pushed (main). Audit-only egress: Tor relays are on arbitrary addresses.
+  smoke:
+    name: Smoke ${{ matrix.arch }}${{ matrix.bridges == '1' && ' (bridges)' || '' }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, variant: default, bridges: "0" }
+          - { arch: arm64, runner: ubuntu-24.04-arm, variant: default, bridges: "0" }
+          - { arch: amd64, runner: ubuntu-24.04, variant: bridges, bridges: "1" }
+          - { arch: arm64, runner: ubuntu-24.04-arm, variant: bridges, bridges: "1" }
+    permissions:
+      contents: read # checkout
+      packages: read # pull the pushed digest (main branch only)
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the scan (main branch; holds the pushed digest)
+        if: env.PUBLISH == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan-${{ matrix.variant }}-${{ matrix.arch }}
+          path: scan
+
+      - name: Download the image (pull request)
+        if: env.PUBLISH != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.variant }}-${{ matrix.arch }}
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Select image under test
+        id: under-test
+        run: |
+          if [ "$PUBLISH" = true ]; then
+            ref="ghcr.io/${GITHUB_REPOSITORY,,}@$(cat scan/digest)"
+            docker pull "$ref"
+          else
+            gunzip -c image.tar.gz | docker load
+            ref=torproxy:ci
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test (live Tor bootstrap)
+        env:
+          REF: ${{ steps.under-test.outputs.ref }}
+          REQUIRE_TOR: "1"
+        run: ci/smoke-test.sh "$REF"
+
   publish:
     name: Sign, attest and publish (${{ matrix.variant }})
-    needs: build
+    needs: [build, smoke]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -347,7 +479,27 @@ jobs:
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            uploads.github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            *.actions.githubusercontent.com:443
+            ghcr.io:443
+            mirror.gcr.io:443
+            pkg-containers.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+            rekor.sigstore.dev:443
+            fulcio.sigstore.dev:443
+            timestamp.sigstore.dev:443
+            index.crates.io:443
+            gitlab.torproject.org:443
+            proxy.golang.org:443
+            pypi.org:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -362,7 +514,11 @@ jobs:
           pattern: scan-${{ matrix.variant }}-*
           path: scans
 
+      # BuildKit from Google's Docker Hub mirror: Docker Hub's blob CDN hosts
+      # vary by region, which an egress allow-list can't follow.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -455,7 +611,7 @@ jobs:
   # the repository's watchers, and close it when a later run succeeds.
   alert:
     name: Report main-branch status
-    needs: [lint, bases, build, publish]
+    needs: [lint, bases, build, smoke, publish]
     if: ${{ always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -464,7 +620,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
 
       - name: Open, update or close the tracking issue
         env:

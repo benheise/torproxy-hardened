@@ -1,4 +1,6 @@
-# syntax=docker/dockerfile:1.7
+# No "# syntax=" line: BuildKit's built-in Dockerfile frontend supports
+# everything used here, and a syntax directive would fetch an unpinned
+# frontend image from Docker Hub at build time.
 #
 # Tor SOCKS5 proxy: Arti (the Tor Project's Rust Tor implementation) as a
 # single process on Chainguard glibc-dynamic. No shell, no package manager,
