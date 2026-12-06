@@ -13,7 +13,7 @@ The image has no shell and no package manager, and runs as UID 65532. It works w
 | Bridges / PTs | obfs4proxy 0.0.14 (unmaintained) | `bridges` variant only: lyrebird (obfs4, webtunnel, meek_lite, snowflake) |
 | Base | Debian 13, 131 deb packages | Chainguard glibc-dynamic, 8 apk packages (adds Wolfi `sqlite-libs`) |
 | Process model | tini + runit + shell entrypoint | Arti is PID 1 |
-| Trivy (2026-11-20; default variant 2026-12-06) | 292 CVEs (13 critical, 155 high) | 1 medium (`rsa` Marvin timing attack: needs an RSA private key, and a Tor client holds none) |
+| Trivy (2026-11-20; default variant 2026-12-06) | 292 CVEs (13 critical, 155 high) | 1 medium (`rsa`, not affected: VEX attached, see [VEX](#vex)) |
 | Grype (2026-11-20; default variant 2026-12-06) | 293 CVEs (51 critical, 248 high) | 1 medium (same) |
 | SBOM components (default variant) | — | 417 (was 486 with lyrebird and vendored C libraries) |
 | Compressed / unpacked size | 62.2 MB / 263 MB | default variant: 52.9 MB unpacked (was 81.2 MB) |
@@ -157,7 +157,7 @@ Publishing happens only if every platform passed. `ci/publish.sh` then:
 
 1. Creates the multi-platform index with only a `sha-<commit>` tag, and checks that it references exactly the digests that were tested and scanned.
 2. Signs the index and each platform image with keyless cosign (the GitHub OIDC identity of this workflow on `main`).
-3. Attests each platform's SPDX SBOM (Syft) and vulnerability report (Trivy, cosign-vuln format), and adds GitHub build provenance for the index.
+3. Attests each platform's SPDX SBOM (Syft), vulnerability report (Trivy, cosign-vuln format) and OpenVEX statements (`ci/vex.sh`), and adds GitHub build provenance for the index.
 4. Runs `scripts/verify-image.sh` against the digest. Only if every signature and attestation verifies does it move `latest`, `arti-<version>` and `<YYYY-MM-DD>`, and it then checks that each tag resolves to the signed digest.
 
 Where the results go:
@@ -167,13 +167,37 @@ Where the results go:
 - **Workflow artifacts** (90 days): `scan-<arch>` holds all scan outputs, both SBOM formats (SPDX and CycloneDX) and the gate summary. `verified-attestations` holds the SBOMs and reports as extracted from the signed attestations.
 - **Run summary:** per-platform scan counts, digests and tags, plus a drift report from `scripts/bump-versions.sh` for Arti, lyrebird and every pinned tool.
 
+### VEX
+
+`vex/statements.json` records findings that scanners report but that don't affect this image, each with a justification. Today that's one: CVE-2023-49092 (GHSA-c38w-74pg-36hr, the Marvin timing attack in the `rsa` crate). The attack recovers a private key by timing private-key operations. Arti runs here only as a client: it uses RSA to verify relay and directory-authority signatures and holds no RSA private key.
+
+At publish time, `ci/vex.sh` turns the statements into an OpenVEX document whose products are the platform and index digests (`pkg:oci/torproxy-hardened@sha256:…?repository_url=ghcr.io/…`). It is attested on each platform image with `--type openvex`. `scripts/verify-image.sh` checks the attestation and, given a directory, writes `vex-<arch>.openvex.json`. Scanners then apply it:
+
+```sh
+scripts/verify-image.sh ghcr.io/<owner>/<repo>:latest ./attestations
+grype ghcr.io/<owner>/<repo>@sha256:… --vex attestations/vex-amd64.openvex.json
+trivy image --vex attestations/vex-amd64.openvex.json ghcr.io/<owner>/<repo>@sha256:…
+```
+
+Both scanners were tested to suppress the `rsa` finding this way, by platform digest and by index digest. A statement names an exact package version, so it stops applying when that package changes, and the new version gets a fresh review. A VEX that doesn't verify against this repository's workflow identity is never used.
+
+### Reproducibility
+
+Main-branch builds set `SOURCE_DATE_EPOCH` to the commit time and use BuildKit's `rewrite-timestamp`. That way, file times and the image creation time don't depend on when the build ran. A consequence: an image's "created" time is its commit's time, even for a weekly rebuild.
+
+`.github/workflows/repro.yml` (monthly, or on demand) checks the result:
+
+1. It builds the default amd64 image twice, on two runners, with no cache and the same verified base digests.
+2. `ci/repro-fingerprint.sh` fingerprints both builds: the manifest, the config, each layer, and the sha256 of `/usr/bin/arti` and `/usr/bin/healthcheck`.
+3. It compares them. The workflow fails if either binary differs. The whole image can still differ if Wolfi publishes a new `sqlite-libs` between the two builds.
+
 ### Verifying an image
 
 ```sh
 scripts/verify-image.sh ghcr.io/<owner>/<repo>:latest ./attestations
 ```
 
-This checks the keyless signature on the index and each platform, the SBOM and vulnerability attestations, and the GitHub build provenance (needs `gh`, logged in). It accepts only signatures from `build.yml` on `refs/heads/main` of the repository in the image path, and rejects provenance from self-hosted runners. With a directory argument, it writes each platform's verified SBOM and vulnerability report there. It needs docker (buildx), cosign 3.x and jq.
+This checks the keyless signature on the index and each platform, the SBOM, vulnerability and VEX attestations (a missing VEX is a warning: images published before 2026-12-07 have none), and the GitHub build provenance (needs `gh`, logged in). It accepts only signatures from `build.yml` on `refs/heads/main` of the repository in the image path, and rejects provenance from self-hosted runners. With a directory argument, it writes each platform's verified SBOM, vulnerability report and VEX there. It needs docker (buildx), cosign 3.x and jq.
 
 ### Setting up the repository
 

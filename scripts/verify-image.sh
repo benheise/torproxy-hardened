@@ -6,9 +6,13 @@
 # For the multi-platform index and each platform image, checks:
 #   - a keyless cosign signature made by this repository's build workflow
 #   - SPDX SBOM and vulnerability-report attestations from that workflow
+#   - OpenVEX attestation from that workflow, if present (images published
+#     before 2026-12-07 have none; a missing or unverifiable VEX is a warning,
+#     never trusted)
 #   - GitHub build provenance on the index (needs gh; skipped with a warning)
-# With OUTDIR, the verified SBOM and vulnerability report for each platform
-# are written there.
+# With OUTDIR, the verified SBOM, vulnerability report and VEX for each
+# platform are written there. Apply the VEX when scanning:
+#   grype IMAGE@DIGEST --vex OUTDIR/vex-<arch>.openvex.json
 #
 #   GITHUB_REPOSITORY  owner/repo that built the image (default: from IMAGE)
 #   WORKFLOW_REF       ref the workflow ran on (default: refs/heads/main)
@@ -101,6 +105,18 @@ for entry in "${platforms[@]}"; do
     else
       rm -f "$outdir/vuln-$arch.json"; echo "  FAIL  extract vulnerability report"; failures=$((failures + 1))
     fi
+  fi
+  if cosign verify-attestation "${trust[@]}" --type openvex "$repo_path@$digest" >/dev/null 2>&1; then
+    echo "  ok    VEX attestation (OpenVEX)"
+    if [[ -n "$outdir" ]]; then
+      if predicate openvex "$digest" > "$outdir/vex-$arch.openvex.json" && jq -e '.statements' "$outdir/vex-$arch.openvex.json" >/dev/null; then
+        echo "        wrote vex-$arch.openvex.json ($(jq '.statements | length' "$outdir/vex-$arch.openvex.json") statements)"
+      else
+        rm -f "$outdir/vex-$arch.openvex.json"; echo "  warn  could not extract the VEX"
+      fi
+    fi
+  else
+    echo "  warn  no verifiable VEX attestation (not used)"
   fi
 done
 

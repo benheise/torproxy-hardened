@@ -5,7 +5,8 @@
 #   ci/publish.sh index            create the index from $SCANS/scan-*/digest,
 #                                  tagged sha-<commit>[-bridges] only (a candidate)
 #   ci/publish.sh sign DIGEST      sign the index and each platform image;
-#                                  attest each platform's SBOM and vuln report
+#                                  attest each platform's SBOM, vuln report and
+#                                  OpenVEX statements (ci/vex.sh)
 #   ci/publish.sh promote DIGEST   verify everything as a consumer would, then
 #                                  move the variant's tags and check that every
 #                                  tag resolves to DIGEST:
@@ -78,6 +79,10 @@ case $cmd in
       platform=$(cat "$dir/digest")
       cosign attest --yes "${signing[@]}" --type spdxjson --predicate "$dir/sbom.spdx.json" "$IMAGE@$platform"
       cosign attest --yes "${signing[@]}" --type vuln --predicate "$dir/trivy.cosign-vuln.json" "$IMAGE@$platform"
+      # VEX: products are this platform's digest and the index digest, so
+      # scanners apply it whichever of the two a consumer scans.
+      "$root/ci/vex.sh" "$IMAGE" "$platform" "$digest" > "$dir/vex.openvex.json"
+      cosign attest --yes "${signing[@]}" --type openvex --predicate "$dir/vex.openvex.json" "$IMAGE@$platform"
     done
     ;;
 
