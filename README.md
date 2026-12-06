@@ -122,9 +122,13 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 | Build (amd64 and arm64, native runners) | build, smoke test, scan, gate; nothing pushed | fresh build pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
 | Publish | — | index, sign, attest, verify, then move tags |
 
-The smoke test (`ci/smoke-test.sh`) runs the image read-only with no capabilities, checks the user, stop signal, missing shell, version label, SOCKS5 handshake, clean stop, restart and the lyrebird launch for bridges. In CI (`REQUIRE_TOR=1`) it also waits for a real Tor bootstrap and requires `IsTor: true` both from the in-container healthcheck and from a host client over `socks5h`.
+The smoke test (`ci/smoke-test.sh`) runs the image read-only with no capabilities, checks the user, stop signal, missing shell, version label, SOCKS5 handshake, clean stop, restart and the lyrebird launch for bridges. In CI (`REQUIRE_TOR=1`) it also waits for a real Tor bootstrap and requires `IsTor: true` both from the in-container healthcheck and from a host client over `socks5h`. The host client gets three tries, each with a new SOCKS username so Arti builds a fresh circuit: one bad exit is not an image defect, but a broken image fails every try.
 
 The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from Trivy or Grype that has a fix. Unfixed findings are reported but don't fail. To accept a finding, add it to `ci/allowlist.txt` with an expiry date and a reason; expired entries stop applying.
+
+If the strict gate blocks, the job scans the image currently published as `latest` (same platform) and re-runs the gate in no-regression mode (`BASELINE=dir ci/gate.sh`): only findings the published image doesn't already have fail the build. A candidate that is no worse than what users run today ships, with a warning and the remaining findings listed in the summary. Without this, one finding in an optional component kept the older, more vulnerable image live and froze every base-image and Arti update behind it.
+
+On `main` and scheduled runs, a failure opens (or comments on) an issue titled "Main build is failing: latest is not being updated", which notifies the repository's watchers. The next successful run closes it.
 
 Publishing happens only if every platform passed. `ci/publish.sh` then:
 
