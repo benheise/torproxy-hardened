@@ -10,12 +10,13 @@ The image has no shell and no package manager, and runs as UID 65532. It works w
 |---|---|---|
 | Tor implementation | C tor 0.4.9.11 (Debian) | Arti 2.8.0 (Rust, memory-safe) |
 | HTTP proxy | Privoxy 4.0.0 on 8118 | none (SOCKS5 only) |
-| Bridges / PTs | obfs4proxy 0.0.14 (unmaintained) | lyrebird 0.10.0 (obfs4, webtunnel, meek_lite, snowflake) |
-| Base | Debian 13, 131 deb packages | Chainguard glibc-dynamic, 7 apk packages |
+| Bridges / PTs | obfs4proxy 0.0.14 (unmaintained) | `bridges` variant only: lyrebird (obfs4, webtunnel, meek_lite, snowflake) |
+| Base | Debian 13, 131 deb packages | Chainguard glibc-dynamic, 8 apk packages (adds Wolfi `sqlite-libs`) |
 | Process model | tini + runit + shell entrypoint | Arti is PID 1 |
-| Trivy (2026-11-20) | 292 CVEs (13 critical, 155 high) | 0 |
-| Grype (2026-11-20) | 293 CVEs (51 critical, 248 high) | 2 (glibc, medium + low, no upstream fix) |
-| Compressed / unpacked size | 62.2 MB / 263 MB | 23.4 MB / 81.2 MB |
+| Trivy (2026-11-20; default variant 2026-12-06) | 292 CVEs (13 critical, 155 high) | 1 medium (`rsa` Marvin timing attack: needs an RSA private key, and a Tor client holds none) |
+| Grype (2026-11-20; default variant 2026-12-06) | 293 CVEs (51 critical, 248 high) | 1 medium (same) |
+| SBOM components (default variant) | — | 417 (was 486 with lyrebird and vendored C libraries) |
+| Compressed / unpacked size | 62.2 MB / 263 MB | default variant: 52.9 MB unpacked (was 81.2 MB) |
 | Works as published | No (see below) | Yes |
 
 The published `latest-debian` image does not currently work. The `tordocker` user's home directory is `/nonexistent` and the torrc sets no `DataDirectory`, so tor fails config validation and runit restarts it every second. Its `BRIDGE` handling is also broken: `torrc.base` has no trailing newline, which merges lines into `BridgeRelay 0UseBridges 1`, and a `printf '%sn'` typo drops every bridge after the first.
@@ -24,7 +25,16 @@ Privoxy is gone. In the old image it loaded no action or filter files, so all it
 
 ## Run
 
-CI publishes signed images to `ghcr.io/<owner>/<repo>` (see [CI](#ci)). Verify, then run:
+CI publishes signed images to `ghcr.io/<owner>/<repo>` (see [CI](#ci)) in two variants:
+
+| Variant | Tags | Contents |
+|---|---|---|
+| default | `latest`, `arti-<version>`, `<YYYY-MM-DD>`, `sha-<commit>` | Arti only: SOCKS5 proxy, onion-service client, vanguards |
+| bridges | `bridges`, `bridges-arti-<version>`, `bridges-<YYYY-MM-DD>`, `sha-<commit>-bridges` | adds Arti's bridge and pluggable-transport support, and lyrebird |
+
+Use the default variant unless Tor is blocked where the proxy runs. The bridges variant adds about 66 Go modules (lyrebird's dependency tree includes the AWS SDK and the pion WebRTC/DTLS stack), and before the split every High or Critical finding the gate hit came from that tree.
+
+Verify, then run:
 
 ```sh
 scripts/verify-image.sh ghcr.io/<owner>/<repo>:latest
@@ -46,7 +56,7 @@ The `/var/lib/arti` volume holds guard state and the directory cache. Keep it ac
 
 ### Bridges
 
-Mount a TOML file into `/etc/arti/arti.d/`:
+Bridges need the `bridges` image (`ghcr.io/<owner>/<repo>:bridges`, or build with `--build-arg WITH_BRIDGES=1`); the default image has no bridge support and no lyrebird. Mount a TOML file into `/etc/arti/arti.d/`:
 
 ```toml
 [bridges]
@@ -80,13 +90,20 @@ The image sets `STOPSIGNAL SIGINT`. As PID 1, Arti ignores SIGTERM, so without t
 
 - Port 8118 (Privoxy) is gone. Use SOCKS5 on 9050.
 - The data path is `/var/lib/arti` and the UID is 65532 (the old image used `tordocker`, UID 102).
-- The `BRIDGE` environment variable is replaced by a mounted `bridges.toml`.
+- The `BRIDGE` environment variable is replaced by a mounted `bridges.toml`, in the `bridges` image.
 - There is no shell, so `docker exec ... sh` doesn't work. Debug with `docker logs`, or run a throwaway container with an overridden entrypoint such as `--entrypoint /usr/bin/arti torproxy:arti --version`.
 
 ## Build
 
 ```sh
-docker buildx build -t torproxy:arti .
+docker buildx build -t torproxy:arti .                                    # default variant
+docker buildx build --build-arg WITH_BRIDGES=1 -t torproxy:arti-bridges . # with bridges and lyrebird
+```
+
+To build from the same pinned, signature-verified base images as CI (needs cosign):
+
+```sh
+docker buildx build $(ci/resolve-bases.sh --build-args) -t torproxy:arti .
 ```
 
 Behind a TLS-inspecting proxy, pass its CA as a BuildKit secret; it is used only in build stages and never reaches the final image:
@@ -99,10 +116,12 @@ The first build compiles Arti (about 9 minutes on 2 cores). Cargo's registry and
 
 ### Supply chain
 
-- **Arti**: built from crates.io with `--locked`, so the release's `Cargo.lock` pins the whole dependency tree and cargo verifies crate checksums. It uses `rustls-ring` instead of OpenSSL. HTTP CONNECT and the DNS proxy are not compiled in. `cargo auditable` embeds all 412 crates in the binary, so syft, trivy and grype can inventory and scan them.
-- **lyrebird**: fetched through the Go module proxy and verified against sum.golang.org. Version 0.10.0 pins dependencies that govulncheck reports as reachable (`golang.org/x/net`, `x/crypto`, `klauspost/compress`, `andybalholm/brotli`). The build bumps them with `LYREBIRD_DEP_BUMPS`, runs lyrebird's `go vet` and test suite, and then runs govulncheck.
+- **Base images**: `ci/resolve-bases.sh` resolves each Chainguard `:latest` tag (taken from the Dockerfile's `ARG` defaults) to its index digest and verifies Chainguard's keyless signature on it (identity `https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main`). CI runs it once per run and builds every platform and variant from those digests, so a swapped or poisoned upstream tag can't flow into an image this repository signs. The runtime base digest is recorded in the image's `org.opencontainers.image.base.name` label.
+- **Arti**: built from crates.io with `--locked`, so the release's `Cargo.lock` pins the whole dependency tree and cargo verifies crate checksums. It uses `rustls-ring` instead of OpenSSL. Not compiled in: HTTP CONNECT, the DNS proxy, `compression` and `static-sqlite`. `compression` adds xz and zstd, vendored C decompressors fed by directory caches (which are Tor relays); without it Arti uses deflate, which is pure Rust, at the cost of larger directory downloads. `static-sqlite` compiles a vendored SQLite into the binary, where scanners can't see it (it was 3.53.2, five patch releases behind); instead Arti links Wolfi's `sqlite-libs`, which is in the apk database and patched by Chainguard. `cargo auditable` embeds all crates (406 in the default variant) in the binary, so syft, trivy and grype can inventory and scan them.
+- **SBOM policy**: `ci/check-sbom.sh` fails the build if any crate vendors xz or zstd, if SQLite isn't the `sqlite-libs` package, if the default variant contains lyrebird or its dependencies, or if the bridges variant lacks lyrebird.
+- **lyrebird** (bridges variant only): fetched through the Go module proxy and verified against sum.golang.org. Version 0.10.0 pins dependencies that govulncheck reports as reachable (`golang.org/x/net`, `x/crypto`, `klauspost/compress`, `andybalholm/brotli`). The build bumps them with `LYREBIRD_DEP_BUMPS`, runs lyrebird's `go vet` and test suite, and then runs govulncheck.
 - **Gate**: govulncheck runs on both Go binaries and fails the build on any reachable vulnerability. Override deliberately with `--build-arg GOVULNCHECK=0`.
-- **Runtime libraries**: the build adds any shared libraries Arti needs to the base's apk database with `apk add --root`, so SBOM tools see them. Arti 2.8.0 needs only glibc and libgcc, which the base already provides, so no packages are added today.
+- **Runtime libraries**: the build adds any shared libraries Arti needs to the base's apk database with `apk add --root`, so SBOM tools see them. Today that is `sqlite-libs`; glibc and libgcc come with the base.
 
 ### Keeping it current
 
@@ -113,7 +132,7 @@ scripts/bump-versions.sh --apply   # rewrite the Arti and lyrebird ARG pins, the
 
 When you bump lyrebird, check whether its `go.mod` already includes the `LYREBIRD_DEP_BUMPS` versions, and remove entries that are no longer needed. The govulncheck gate fails the build if a needed bump is missing.
 
-The Chainguard base images use the free `:latest` tags, which are rebuilt continuously. Rebuild regularly (for example weekly in CI) to pick up base fixes, and pin by digest if you need reproducible builds.
+The Chainguard base images use the free `:latest` tags, which are rebuilt continuously. CI resolves and verifies them on every run (see Supply chain) and rebuilds weekly to pick up base fixes.
 
 ## CI
 
@@ -122,8 +141,9 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 | Job | Pull request | `main` (push, schedule, manual) |
 |---|---|---|
 | Lint | hadolint, shellcheck, healthcheck `go vet`/tests, actionlint, zizmor (pedantic) | same |
-| Build (amd64 and arm64, native runners) | build, smoke test, scan, gate; nothing pushed | fresh build pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
-| Publish | — | index, sign, attest, verify, then move tags |
+| Resolve and verify base images | resolve the four Chainguard bases to digests, verify Chainguard's signatures | same |
+| Build (amd64 and arm64 × default and bridges, native runners) | build, smoke test, scan, SBOM policy, gate; nothing pushed | fresh build pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
+| Publish (per variant) | — | index, sign, attest, verify, then move the variant's tags |
 
 The smoke test (`ci/smoke-test.sh`) runs the image read-only with no capabilities and the same memory, CPU and OOM settings as the stack, checks the memory quota, the user, stop signal, missing shell, version label, SOCKS5 handshake, clean stop, restart and the lyrebird launch for bridges. In CI (`REQUIRE_TOR=1`) it also waits for a real Tor bootstrap and requires `IsTor: true` both from the in-container healthcheck and from a host client over `socks5h`. The host client gets three tries, each with a new SOCKS username so Arti builds a fresh circuit: one bad exit is not an image defect, but a broken image fails every try.
 
@@ -161,7 +181,7 @@ This checks the keyless signature on the index and each platform, the SBOM and v
 - The first publish creates a private GHCR package. Make it public in the package settings if you want anonymous pulls. It links to the repository through the `org.opencontainers.image.source` label.
 - `ubuntu-24.04-arm` runners are free on public repositories. On private repositories they have 2 vCPUs and use the plan's included Actions minutes.
 - Code scanning needs a public repository or GitHub Advanced Security. Without it the SARIF upload is skipped, and the SARIF is still in the artifact.
-- Require the `Lint`, `Build amd64` and `Build arm64` checks in branch protection for `main`.
+- Require the `Lint`, `Resolve and verify base images`, `Build amd64`, `Build arm64`, `Build amd64 (bridges)` and `Build arm64 (bridges)` checks in branch protection for `main`.
 - GitHub disables scheduled workflows after 60 days without repository activity. Re-enable the workflow from the Actions tab if that happens.
 - On `main`, each build pushes platform images by digest before testing them. A run that fails the smoke test or gate leaves those untagged, unsigned digests in GHCR. Nothing references them; a GHCR retention policy or cleanup action can remove untagged versions.
 - Harden-Runner runs in `audit` mode. After a few runs, its insights list the endpoints the jobs reach, and you can switch to `egress-policy: block` with those as `allowed-endpoints`.
@@ -180,4 +200,3 @@ The scanners run as digest-pinned containers, so local results match CI.
 
 - The Tor Project calls Arti fast-moving. Its CLI is not covered by semver, and it has no control port, so tools that speak Tor's control protocol (nyx, stem) won't work.
 - Live Tor bootstrap was not verified where this image was first built, because outbound connections to Tor relays were blocked there. The CI smoke test covers it on every run (`REQUIRE_TOR=1`).
-- The two remaining Grype findings are glibc issues with no upstream fix (CVE-2026-115819, medium: wide `scanf` family; CVE-2026-100290, low: `regcomp`/`regexec`). Arti's binary imports none of these functions (checked against its dynamic symbol table), and the Go binaries are static and don't use glibc.

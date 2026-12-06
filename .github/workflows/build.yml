@@ -1,14 +1,21 @@
 # Build, test, scan and publish the torproxy image.
 #
-# Pull requests: build both platforms on native runners, smoke-test with a live
-# Tor bootstrap, scan, and apply the vulnerability gate. Nothing is pushed.
+# Every run first resolves the Chainguard base images to digests and verifies
+# Chainguard's signature on each; the builds use those exact digests.
+#
+# Pull requests: build both variants (default; bridges = with lyrebird) for
+# both platforms on native runners, smoke-test with a live Tor bootstrap,
+# scan, check the SBOM policy and apply the vulnerability gate. Nothing is
+# pushed.
 #
 # Main branch (push, weekly schedule, manual run): the same, from a fresh
 # no-cache build. Each platform is pushed by digest only (no tag), tested and
-# scanned as pulled from the registry. Then the publish job creates the index,
-# signs it keylessly, attests each platform's SBOM and vulnerability report,
-# adds build provenance, verifies all of it the way a consumer would, and only
-# then moves the tags: latest, arti-<version>, <YYYY-MM-DD>, sha-<commit>.
+# scanned as pulled from the registry. Then, per variant, the publish job
+# creates the index, signs it keylessly, attests each platform's SBOM and
+# vulnerability report, adds build provenance, verifies all of it the way a
+# consumer would, and only then moves the tags:
+#   default: latest, arti-<version>, <YYYY-MM-DD>, sha-<commit>
+#   bridges: bridges, bridges-arti-<version>, bridges-<YYYY-MM-DD>, sha-<commit>-bridges
 name: build
 
 on:
@@ -69,21 +76,62 @@ jobs:
       - name: zizmor
         run: pipx run "zizmor==${ZIZMOR_VERSION}" --offline --persona pedantic .github/workflows
 
-  build:
-    name: Build ${{ matrix.arch }}
+  # Resolve each Chainguard :latest base to one digest for the whole run, and
+  # verify Chainguard's keyless signature on it. Every build job uses exactly
+  # these digests, so all platforms and variants share the same verified bases.
+  bases:
+    name: Resolve and verify base images
     needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      build-args: ${{ steps.resolve.outputs.build-args }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - name: Resolve and verify
+        id: resolve
+        run: |
+          ci/resolve-bases.sh > bases.txt
+          {
+            echo "build-args<<BASES_EOF"
+            cat bases.txt
+            echo "BASES_EOF"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Base images (signature verified)"
+            echo
+            echo '```'
+            cat bases.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.arch }}${{ matrix.bridges == '1' && ' (bridges)' || '' }}
+    needs: bases
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
+        # GitHub-hosted arm64 runner: free on public repositories; on private
+        # repositories it has 2 vCPUs and uses the plan's included minutes.
         include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          # GitHub-hosted arm64 runner: free on public repositories; on private
-          # repositories it has 2 vCPUs and uses the plan's included minutes.
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+          - { arch: amd64, runner: ubuntu-24.04, variant: default, bridges: "0" }
+          - { arch: arm64, runner: ubuntu-24.04-arm, variant: default, bridges: "0" }
+          - { arch: amd64, runner: ubuntu-24.04, variant: bridges, bridges: "1" }
+          - { arch: arm64, runner: ubuntu-24.04-arm, variant: bridges, bridges: "1" }
     permissions:
       contents: read # checkout
       packages: write # push platform images by digest (main branch only)
@@ -124,10 +172,13 @@ jobs:
           no-cache: true
           provenance: false
           sbom: false
+          build-args: |
+            WITH_BRIDGES=${{ matrix.bridges }}
+            ${{ needs.bases.outputs.build-args }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}-${{ matrix.variant }}
           outputs: type=image,name=${{ steps.name.outputs.image }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Build (pull request, not pushed)
@@ -139,7 +190,10 @@ jobs:
           pull: true
           provenance: false
           sbom: false
-          cache-from: type=gha,scope=build-${{ matrix.arch }}
+          build-args: |
+            WITH_BRIDGES=${{ matrix.bridges }}
+            ${{ needs.bases.outputs.build-args }}
+          cache-from: type=gha,scope=build-${{ matrix.arch }}-${{ matrix.variant }}
           load: true
           tags: torproxy:ci
 
@@ -170,10 +224,18 @@ jobs:
           REF: ${{ steps.under-test.outputs.ref }}
           DIGEST: ${{ steps.push.outputs.digest }}
           ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           ci/scan.sh "$REF" scan
           echo "$ARCH" > scan/platform
+          echo "$VARIANT" > scan/variant
           if [ -n "$DIGEST" ]; then echo "$DIGEST" > scan/digest; fi
+
+      - name: SBOM policy (no vendored C, system SQLite, variant contents)
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: ci/check-sbom.sh scan "$VARIANT"
 
       # Strict gate first. If it blocks, scan the image users run today and
       # fail only on findings that image doesn't already have: a candidate that
@@ -184,26 +246,33 @@ jobs:
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         continue-on-error: true
         env:
-          PUBLISHED: ${{ steps.name.outputs.image }}:latest
+          IMAGE: ${{ steps.name.outputs.image }}
+          FLOATING: ${{ matrix.variant == 'bridges' && 'bridges' || 'latest' }}
           ARCH: ${{ matrix.arch }}
         run: |
           if ci/gate.sh scan; then exit 0; fi
-          echo "Strict gate blocked; comparing with the published $PUBLISHED (linux/$ARCH)"
-          if ! docker pull -q --platform "linux/$ARCH" "$PUBLISHED"; then
-            echo "::warning::No published image to compare with; the strict gate applies."
-            exit 1
-          fi
-          ci/scan.sh "$PUBLISHED" baseline
-          BASELINE=baseline ci/gate.sh scan
+          # The variant's published image; the first bridges run falls back to
+          # latest, which included lyrebird before the variants split.
+          for published in "$IMAGE:$FLOATING" "$IMAGE:latest"; do
+            echo "Strict gate blocked; comparing with the published $published (linux/$ARCH)"
+            if docker pull -q --platform "linux/$ARCH" "$published"; then
+              ci/scan.sh "$published" baseline
+              BASELINE=baseline ci/gate.sh scan
+              exit $?
+            fi
+          done
+          echo "::warning::No published image to compare with; the strict gate applies."
+          exit 1
 
       - name: Job summary
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         env:
           ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
           REF: ${{ steps.under-test.outputs.ref }}
         run: |
           {
-            echo "## linux/$ARCH"
+            echo "## linux/$ARCH ($VARIANT)"
             echo
             echo "Image: \`$REF\`"
             echo
@@ -218,7 +287,7 @@ jobs:
         uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: scan/trivy.sarif
-          category: trivy-${{ matrix.arch }}
+          category: trivy-${{ matrix.arch }}-${{ matrix.variant }}
 
       # Reporting only (the SARIF is also in the artifact): a private repository
       # without code scanning would otherwise fail the job here.
@@ -228,13 +297,13 @@ jobs:
         uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: scan/grype.sarif
-          category: grype-${{ matrix.arch }}
+          category: grype-${{ matrix.arch }}-${{ matrix.variant }}
 
       - name: Upload scans and SBOMs
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: scan-${{ matrix.arch }}
+          name: scan-${{ matrix.variant }}-${{ matrix.arch }}
           path: scan/
           if-no-files-found: error
           retention-days: 90
@@ -253,11 +322,15 @@ jobs:
           fi
 
   publish:
-    name: Sign, attest and publish
+    name: Sign, attest and publish (${{ matrix.variant }})
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, bridges]
     permissions:
       contents: read # checkout
       packages: write # create the index, push signatures and attestations, move tags
@@ -278,7 +351,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: scan-*
+          pattern: scan-${{ matrix.variant }}-*
           path: scans
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -299,6 +372,7 @@ jobs:
           IMAGE: ${{ steps.name.outputs.image }}
           SHA: ${{ github.sha }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          VARIANT: ${{ matrix.variant }}
         run: ci/publish.sh index
 
       - name: Sign, and attest SBOM and vulnerability report per platform
@@ -322,6 +396,7 @@ jobs:
           IMAGE: ${{ steps.name.outputs.image }}
           DIGEST: ${{ steps.index.outputs.digest }}
           SHA: ${{ github.sha }}
+          VARIANT: ${{ matrix.variant }}
           GH_TOKEN: ${{ github.token }}
         run: ci/publish.sh promote "$DIGEST"
 
@@ -331,9 +406,10 @@ jobs:
           IMAGE: ${{ steps.name.outputs.image }}
           DIGEST: ${{ steps.index.outputs.digest }}
           TAGS: ${{ steps.promote.outputs.tags }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           {
-            echo "## Published"
+            echo "## Published ($VARIANT)"
             echo
             echo "| | |"
             echo "|---|---|"
@@ -361,7 +437,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: verified-attestations
+          name: verified-attestations-${{ matrix.variant }}
           path: verified/
           if-no-files-found: warn
           retention-days: 90
@@ -371,7 +447,7 @@ jobs:
   # the repository's watchers, and close it when a later run succeeds.
   alert:
     name: Report main-branch status
-    needs: [lint, build, publish]
+    needs: [lint, bases, build, publish]
     if: ${{ always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
