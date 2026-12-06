@@ -8,11 +8,14 @@
 #                                  attest each platform's SBOM, vuln report and
 #                                  OpenVEX statements (ci/vex.sh)
 #   ci/publish.sh promote DIGEST   verify everything as a consumer would, then
-#                                  move the variant's tags and check that every
-#                                  tag resolves to DIGEST:
-#                                    default: latest, arti-<version>, <YYYY-MM-DD>
-#                                    bridges: bridges, bridges-arti-<version>,
-#                                             bridges-<YYYY-MM-DD>
+#                                  move the variant's versioned tags and check
+#                                  that every tag resolves to DIGEST:
+#                                    default: arti-<version>, <YYYY-MM-DD>
+#                                    bridges: bridges-arti-<version>, bridges-<YYYY-MM-DD>
+#   ci/publish.sh release DIGEST   verify again, then move the floating tag that
+#                                  consumers follow (default: latest, bridges:
+#                                  bridges). CI runs this in the protected
+#                                  `release` environment, after approval.
 #
 # Env: IMAGE (registry/name, no tag), SHA (commit), SOURCE (repository URL),
 #      VARIANT (default | bridges; default: default),
@@ -22,7 +25,7 @@
 # pair, without the transparency log, instead of keyless signing.
 set -euo pipefail
 
-cmd=${1:?usage: publish.sh index | sign DIGEST | promote DIGEST}
+cmd=${1:?usage: publish.sh index | sign DIGEST | promote DIGEST | release DIGEST}
 : "${IMAGE:?IMAGE is required}"
 scans=${SCANS:-scans}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -93,7 +96,7 @@ case $cmd in
       "$root/scripts/verify-image.sh" "$IMAGE@$digest" "${VERIFIED_DIR:-verified}"
     arti=$(sed -n 's/^ARG ARTI_VERSION=//p' "$root/Dockerfile")
     [[ -n "$arti" ]] || die "ARTI_VERSION not found in the Dockerfile"
-    tags=("$floating" "${prefix}arti-$arti" "${prefix}$(date -u +%F)")
+    tags=("${prefix}arti-$arti" "${prefix}$(date -u +%F)")
     args=()
     for t in "${tags[@]}"; do args+=(--tag "$IMAGE:$t"); done
     docker buildx imagetools create "${args[@]}" "$IMAGE@$digest"
@@ -103,6 +106,17 @@ case $cmd in
       echo "publish.sh: $IMAGE:$t -> $digest"
     done
     out "tags=${tags[*]} sha-${SHA:0:12}$suffix"
+    ;;
+
+  release)
+    digest=${2:?usage: publish.sh release DIGEST}
+    COSIGN_KEY=${TEST_PUBLIC_KEY:-} COSIGN_IGNORE_TLOG=${TEST_PUBLIC_KEY:+1} \
+      "$root/scripts/verify-image.sh" "$IMAGE@$digest"
+    docker buildx imagetools create --tag "$IMAGE:$floating" "$IMAGE@$digest"
+    got=$(digest_of "$IMAGE:$floating")
+    [[ "$got" == "$digest" ]] || die "$IMAGE:$floating resolves to $got, not the signed digest $digest"
+    echo "publish.sh: $IMAGE:$floating -> $digest"
+    out "tags=$floating"
     ;;
 
   *) die "unknown command $cmd" ;;

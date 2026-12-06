@@ -32,6 +32,8 @@ CI publishes signed images to `ghcr.io/<owner>/<repo>` (see [CI](#ci)) in two va
 | default | `latest`, `arti-<version>`, `<YYYY-MM-DD>`, `sha-<commit>` | Arti only: SOCKS5 proxy, onion-service client, vanguards |
 | bridges | `bridges`, `bridges-arti-<version>`, `bridges-<YYYY-MM-DD>`, `sha-<commit>-bridges` | adds Arti's bridge and pluggable-transport support, and lyrebird |
 
+The floating tags `latest` and `bridges` move only after a person approves the run's `release` job (see [Setting up the repository](#setting-up-the-repository)). The versioned tags are published as soon as the image is signed and verified.
+
 Use the default variant unless Tor is blocked where the proxy runs. The bridges variant adds about 66 Go modules (lyrebird's dependency tree includes the AWS SDK and the pion WebRTC/DTLS stack), and before the split every High or Critical finding the gate hit came from that tree.
 
 Verify, then run:
@@ -148,7 +150,8 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 | Resolve and verify base images | resolve the four Chainguard bases to digests, verify Chainguard's signatures | same |
 | Build (amd64 and arm64 × default and bridges, native runners) | build, scan, SBOM policy, gate; the image goes to the smoke job as an artifact, nothing is pushed | fresh build pushed **by digest only**, then pulled back, scanned and gated as pushed |
 | Smoke (same matrix) | live Tor bootstrap with the image as built | live Tor bootstrap with the pushed digest |
-| Publish (per variant) | — | index, sign, attest, verify, then move the variant's tags |
+| Publish (per variant) | — | index, sign, attest, verify, then move the versioned tags |
+| Release (per variant, `release` environment) | — | after approval: verify again, then move `latest` / `bridges` |
 
 The smoke test (`ci/smoke-test.sh`) runs the image read-only with no capabilities and the same memory, CPU and OOM settings as the stack, checks the memory quota, the user, stop signal, missing shell, version label, SOCKS5 handshake, clean stop, restart and the lyrebird launch for bridges. In CI (`REQUIRE_TOR=1`) it also waits for a real Tor bootstrap and requires `IsTor: true` both from the in-container healthcheck and from a host client over `socks5h`. The host client gets three tries, each with a new SOCKS username so Arti builds a fresh circuit: one bad exit is not an image defect, but a broken image fails every try.
 
@@ -163,7 +166,8 @@ Publishing happens only if every platform passed. `ci/publish.sh` then:
 1. Creates the multi-platform index with only a `sha-<commit>` tag, and checks that it references exactly the digests that were tested and scanned.
 2. Signs the index and each platform image with keyless cosign (the GitHub OIDC identity of this workflow on `main`).
 3. Attests each platform's SPDX SBOM (Syft), vulnerability report (Trivy, cosign-vuln format) and OpenVEX statements (`ci/vex.sh`), and adds GitHub build provenance for the index.
-4. Runs `scripts/verify-image.sh` against the digest. Only if every signature and attestation verifies does it move `latest`, `arti-<version>` and `<YYYY-MM-DD>`, and it then checks that each tag resolves to the signed digest.
+4. Runs `scripts/verify-image.sh` against the digest. Only if every signature and attestation verifies does it move `arti-<version>` and `<YYYY-MM-DD>`, and it then checks that each tag resolves to the signed digest.
+5. The `release` job, in the `release` environment, waits for approval, verifies the digest again, and only then moves `latest` (or `bridges`). A push to `main` alone therefore can't change what deployments and the Pi updater pull.
 
 Where the results go:
 
@@ -206,6 +210,8 @@ This checks the keyless signature on the index and each platform, the SBOM, vuln
 
 ### Setting up the repository
 
+- **Release approvals**: in **Settings > Environments**, open (or create) `release`, add yourself under **Required reviewers**, and limit **Deployment branches** to `main`. Until a reviewer is set, the release job runs without waiting. GitHub notifies reviewers when a run is waiting; approve it from the run page.
+- **Branch ruleset on `main`**: require a pull request, require the status checks below, and block force pushes and deletion. Admins may bypass only through a pull request, so nothing, including a token acting as you, can push straight to `main`. Without a second reviewer, the ruleset can't stop someone holding your own credentials; the release approval is the human check that remains.
 - Actions only needs the default read-only `GITHUB_TOKEN`; each job requests what it uses. The workflow sets `permissions: {}` and pins every action to a commit SHA, and Dependabot (`.github/dependabot.yml`) keeps those pins current with a 7-day cooldown.
 - The first publish creates a private GHCR package. Make it public in the package settings if you want anonymous pulls. It links to the repository through the `org.opencontainers.image.source` label.
 - `ubuntu-24.04-arm` runners are free on public repositories. On private repositories they have 2 vCPUs and use the plan's included Actions minutes.

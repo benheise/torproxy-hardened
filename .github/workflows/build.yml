@@ -606,6 +606,100 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
+      - name: Hand the verified digest to the release job
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: mkdir -p release && echo "$DIGEST" > release/digest
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.variant }}
+          path: release/digest
+          if-no-files-found: error
+          retention-days: 30
+
+  # Moves the floating tag consumers follow (latest, bridges), including the
+  # Pi's verify-and-update timer. It runs in the `release` environment: with
+  # required reviewers set on it (Settings > Environments > release), every
+  # move waits for a person to approve it, so a push to main alone can't
+  # change what deployments pull. The versioned tags (arti-<version>, <date>,
+  # sha-<commit>) are already published, signed and verified by then.
+  release:
+    name: Release (${{ matrix.variant }})
+    needs: publish
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, bridges]
+    permissions:
+      contents: read # checkout
+      packages: write # move the floating tag
+      attestations: read # verify build provenance
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            uploads.github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            *.actions.githubusercontent.com:443
+            ghcr.io:443
+            mirror.gcr.io:443
+            pkg-containers.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+            rekor.sigstore.dev:443
+            fulcio.sigstore.dev:443
+            timestamp.sigstore.dev:443
+            index.crates.io:443
+            gitlab.torproject.org:443
+            proxy.golang.org:443
+            pypi.org:443
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ matrix.variant }}
+          path: release
+
+      # BuildKit from Google's Docker Hub mirror (see the build job).
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - name: Verify again and move the floating tag
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          VARIANT: ${{ matrix.variant }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IMAGE=${IMAGE,,}
+          digest=$(cat release/digest)
+          IMAGE=$IMAGE ci/publish.sh release "$digest"
+          tag=latest; [ "$VARIANT" = bridges ] && tag=bridges
+          echo "## Released: \`$IMAGE:$tag\` -> \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
   # A failed main or scheduled run means `latest` is not being updated, so it
   # must not be silent: open (or comment on) a tracking issue, which notifies
   # the repository's watchers, and close it when a later run succeeds.
