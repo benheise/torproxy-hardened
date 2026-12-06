@@ -1,0 +1,19 @@
+[Unit]
+Description=Update the torproxy Portainer stack to the newest verified image
+Documentation=https://github.com/benheise/torproxy-hardened/tree/main/deploy/pi-updater
+Wants=network-online.target
+After=network-online.target docker.service
+ConditionPathExists=/etc/torproxy-updater.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/torproxy-updater.env
+ExecStart=/usr/local/sbin/torproxy-update.sh
+# docker and cosign keep caches under $HOME (buildx state, Sigstore TUF root).
+StateDirectory=torproxy-updater
+Environment=HOME=/var/lib/torproxy-updater
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+TimeoutStartSec=20min
