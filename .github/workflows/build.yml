@@ -117,6 +117,7 @@ jobs:
             objects.githubusercontent.com:443
             release-assets.githubusercontent.com:443
             cgr.dev:443
+            *.r2.cloudflarestorage.com:443
             tuf-repo-cdn.sigstore.dev:443
             rekor.sigstore.dev:443
             fulcio.sigstore.dev:443
