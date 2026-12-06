@@ -20,7 +20,8 @@ console = "info"
 # in /etc/arti/arti.d/ if you run it on a larger, dedicated host.
 memory.max = "256 MiB"
 
-# Bridges: mount a file such as /etc/arti/arti.d/bridges.toml, owned by root
+# Bridges (bridges image only; the default image has no bridge support): mount
+# a file such as /etc/arti/arti.d/bridges.toml, owned by root
 # (or UID 65532) and not group/world-writable, or Arti exits with "Bad owner".
 # Contents:
 #

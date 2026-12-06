@@ -5,13 +5,25 @@
 # non-root. Replaces avpnusr/torprivoxy:latest-debian for SOCKS5-only use.
 #
 # Build:  docker buildx build -t torproxy:arti .
+#         docker buildx build --build-arg WITH_BRIDGES=1 -t torproxy:arti-bridges .
+# Pinned, signature-verified bases (what CI does):
+#         docker buildx build $(ci/resolve-bases.sh --build-args) -t torproxy:arti .
 # Behind a TLS-inspecting proxy, add:  --secret id=ca,src=/path/to/corp-ca.pem
 # Version bumps:  scripts/bump-versions.sh [--apply]
 
+# Base images. CI resolves each :latest tag to a digest, verifies Chainguard's
+# signature on it, and passes the image@sha256 references in (ci/resolve-bases.sh).
 ARG RUST_IMAGE=cgr.dev/chainguard/rust:latest
 ARG GO_IMAGE=cgr.dev/chainguard/go:latest
 ARG WOLFI_BASE=cgr.dev/chainguard/wolfi-base:latest
 ARG RUNTIME_BASE=cgr.dev/chainguard/glibc-dynamic:latest
+
+# 0 (default): Tor client only. 1: add bridge and pluggable-transport support
+# (Arti's bridge-client and pt-client features, plus lyrebird for obfs4,
+# webtunnel, meek and snowflake). Bridges pull in about 66 Go modules (the AWS
+# SDK, the pion WebRTC/DTLS stack); there's no reason to ship them where Tor
+# isn't blocked.
+ARG WITH_BRIDGES=0
 
 # Arti from crates.io, built with --locked (dependency tree pinned by the
 # release's Cargo.lock; crate checksums verified by cargo).
@@ -33,41 +45,71 @@ ARG GOVULNCHECK=1
 ARG GOVULNCHECK_VERSION=v1.10.0
 
 # ------------------------------------------------------------------------------
+# SQLite for Arti's state and directory cache, from Wolfi, linked dynamically.
+# The runtime gets the matching sqlite-libs package through the apk delta
+# below, so it is in the apk database (scanners see it) and Chainguard patches
+# it. Arti's static-sqlite feature would compile a vendored copy into the
+# binary instead, invisible to scanners and only as current as the crate.
+FROM ${WOLFI_BASE} AS sqlite-dev
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+# The version is whatever Wolfi ships today; the runtime package is resolved
+# the same way, from the same repository.
+# hadolint ignore=DL3018
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -s /run/secrets/ca ]; then cat /run/secrets/ca >> /etc/ssl/certs/ca-certificates.crt; fi \
+ && apk add --no-cache sqlite-dev \
+ && mkdir /out && cp -a /usr/lib/libsqlite3.so /usr/lib/libsqlite3.so.0 /usr/lib/libsqlite3.so.3* /out/
+
+# ------------------------------------------------------------------------------
 FROM ${RUST_IMAGE} AS arti
-ARG ARTI_VERSION CARGO_AUDITABLE_VERSION
+ARG ARTI_VERSION CARGO_AUDITABLE_VERSION WITH_BRIDGES
 # Builder stage only; the final image runs as 65532.
 # hadolint ignore=DL3002
 USER 0
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
-ENV CARGO_HOME=/cargo CARGO_HTTP_CAINFO=/etc/ssl/certs/ca-certificates.crt
-# Features: SOCKS5 client with bridges, pluggable transports, onion-service
-# client and vanguards. rustls-ring instead of native-tls (no OpenSSL);
-# HTTP CONNECT and the DNS proxy are not compiled in.
+ENV CARGO_HOME=/cargo CARGO_HTTP_CAINFO=/etc/ssl/certs/ca-certificates.crt SQLITE3_LIB_DIR=/usr/lib
+COPY --from=sqlite-dev /out/ /usr/lib/
+# Features: SOCKS5 client, onion-service client and vanguards; with
+# WITH_BRIDGES=1 also bridges and pluggable transports. rustls-ring instead of
+# native-tls (no OpenSSL). Not compiled in: HTTP CONNECT, the DNS proxy,
+# static-sqlite (see above) and compression: compression adds xz and zstd,
+# vendored C decompressors fed by directory caches, which are relays.
+# Without it Arti uses deflate, which is pure Rust (flate2 with zlib-rs or
+# miniz_oxide); the cost is larger directory downloads.
 # cargo-auditable embeds the crate list in the binary so syft, trivy and
 # grype can inventory and scan Arti's dependencies.
 RUN --mount=type=secret,id=ca,required=false \
     --mount=type=cache,target=/cargo/registry \
     --mount=type=cache,target=/target \
     if [ -s /run/secrets/ca ]; then cat /run/secrets/ca >> /etc/ssl/certs/ca-certificates.crt; fi \
+ && features=tokio,rustls-ring,harden,onion-service-client,vanguards \
+ && if [ "${WITH_BRIDGES}" = 1 ]; then features="$features,bridge-client,pt-client"; fi \
+ && echo "arti features: $features" \
  && cargo install --locked --root /tools cargo-auditable --version "${CARGO_AUDITABLE_VERSION}" \
  && PATH="/tools/bin:$PATH" cargo auditable install --locked --root /out --target-dir /target \
-      arti --version "${ARTI_VERSION}" --no-default-features \
-      --features tokio,rustls-ring,static-sqlite,compression,harden,bridge-client,pt-client,onion-service-client,vanguards \
+      arti --version "${ARTI_VERSION}" --no-default-features --features "$features" \
  && strip --strip-unneeded /out/bin/arti \
  && readelf -d /out/bin/arti | sed -n 's/.*(NEEDED).*\[\(.*\)\]/so:\1/p' | sort -u > /out/.needed-so \
- && cat /out/.needed-so
+ && cat /out/.needed-so \
+ && grep -qx 'so:libsqlite3.so.0' /out/.needed-so
 
 # ------------------------------------------------------------------------------
-FROM ${GO_IMAGE} AS gobuild
-ARG ARTI_VERSION LYREBIRD_VERSION LYREBIRD_MODULE_VERSION LYREBIRD_DEP_BUMPS GOVULNCHECK GOVULNCHECK_VERSION
+FROM ${GO_IMAGE} AS govulncheck
+ARG GOVULNCHECK_VERSION
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -s /run/secrets/ca ]; then cat /run/secrets/ca >> /etc/ssl/certs/ca-certificates.crt; fi \
+ && GOBIN=/tools go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+
+# ------------------------------------------------------------------------------
+# lyrebird: built only for WITH_BRIDGES=1 (BuildKit skips unreferenced stages).
+FROM govulncheck AS lyrebird
+ARG LYREBIRD_VERSION LYREBIRD_MODULE_VERSION LYREBIRD_DEP_BUMPS GOVULNCHECK
 ENV CGO_ENABLED=0 GOFLAGS=-trimpath
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
-# LYREBIRD_DEP_BUMPS is split into words on purpose; govulncheck is pinned
-# through GOVULNCHECK_VERSION.
+# LYREBIRD_DEP_BUMPS is split into words on purpose.
 # hadolint ignore=SC2086,DL3003,DL3062
 RUN --mount=type=secret,id=ca,required=false \
     if [ -s /run/secrets/ca ]; then cat /run/secrets/ca >> /etc/ssl/certs/ca-certificates.crt; fi \
- && GOBIN=/tools go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" \
  && src="$(go mod download -json "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird@${LYREBIRD_MODULE_VERSION}" \
       | sed -n 's/.*"Dir": "\(.*\)".*/\1/p')" \
  && mkdir -p /src && cp -r "$src" /src/lyrebird && chmod -R u+w /src/lyrebird && cd /src/lyrebird \
@@ -75,12 +117,17 @@ RUN --mount=type=secret,id=ca,required=false \
  && go vet ./... && go test ./... \
  && go build -ldflags="-s -w -buildid= -X main.lyrebirdVersion=${LYREBIRD_VERSION}" -o /out/lyrebird ./cmd/lyrebird \
  && if [ "${GOVULNCHECK}" = 1 ]; then /tools/govulncheck ./...; else echo "WARNING: govulncheck gate disabled"; fi
+
+# ------------------------------------------------------------------------------
+FROM govulncheck AS healthcheck
+ARG ARTI_VERSION GOVULNCHECK
+ENV CGO_ENABLED=0 GOFLAGS=-trimpath
 COPY healthcheck/ /src/healthcheck/
 WORKDIR /src/healthcheck
 RUN --mount=type=secret,id=ca,required=false \
     if [ -s /run/secrets/ca ]; then cat /run/secrets/ca >> /etc/ssl/certs/ca-certificates.crt; fi \
  && go vet ./... && go test ./... \
- && go build -ldflags="-s -w -buildid= -X main.version=arti-${ARTI_VERSION}_lyrebird-${LYREBIRD_VERSION}" -o /out/healthcheck . \
+ && go build -ldflags="-s -w -buildid= -X main.version=arti-${ARTI_VERSION}" -o /out/healthcheck . \
  && if [ "${GOVULNCHECK}" = 1 ]; then /tools/govulncheck ./...; fi
 
 # ------------------------------------------------------------------------------
@@ -115,18 +162,17 @@ RUN --mount=type=secret,id=ca,required=false \
  && grep -E '^(P|V):' /rootfs/usr/lib/apk/db/installed | paste - -
 
 # ------------------------------------------------------------------------------
-FROM ${RUNTIME_BASE}
-ARG ARTI_VERSION LYREBIRD_VERSION
-COPY --link --from=rootfs  /delta/ /
-COPY --link --from=arti    /out/bin/arti /usr/bin/arti
-COPY --link --from=gobuild /out/lyrebird /out/healthcheck /usr/bin/
+FROM ${RUNTIME_BASE} AS final-common
+ARG ARTI_VERSION RUNTIME_BASE
+COPY --link --from=rootfs      /delta/ /
+COPY --link --from=arti        /out/bin/arti /usr/bin/arti
+COPY --link --from=healthcheck /out/healthcheck /usr/bin/healthcheck
 COPY --link arti.toml /etc/arti/arti.toml
 
 LABEL org.opencontainers.image.title="torproxy-arti" \
       org.opencontainers.image.description="Arti (Rust Tor client) SOCKS5 proxy on Chainguard glibc-dynamic (non-root, no shell)" \
-      org.opencontainers.image.base.name="cgr.dev/chainguard/glibc-dynamic:latest" \
-      dev.torproxy.arti.version="${ARTI_VERSION}" \
-      dev.torproxy.lyrebird.version="${LYREBIRD_VERSION}"
+      org.opencontainers.image.base.name="${RUNTIME_BASE}" \
+      dev.torproxy.arti.version="${ARTI_VERSION}"
 
 USER 65532:65532
 EXPOSE 9050/tcp
@@ -136,3 +182,18 @@ VOLUME ["/var/lib/arti"]
 HEALTHCHECK --interval=2m --timeout=30s --start-period=2m --start-interval=15s --retries=2 \
   CMD ["/usr/bin/healthcheck"]
 ENTRYPOINT ["/usr/bin/arti", "proxy", "-c", "/etc/arti/arti.toml", "-c", "/etc/arti/arti.d/"]
+
+# ------------------------------------------------------------------------------
+FROM final-common AS final-0
+LABEL dev.torproxy.variant="default"
+
+FROM final-common AS final-1
+ARG LYREBIRD_VERSION
+COPY --link --from=lyrebird /out/lyrebird /usr/bin/lyrebird
+LABEL dev.torproxy.variant="bridges" \
+      dev.torproxy.lyrebird.version="${LYREBIRD_VERSION}"
+
+# ------------------------------------------------------------------------------
+# Selects final-0 or final-1 (stages above, not a registry image).
+# hadolint ignore=DL3006
+FROM final-${WITH_BRIDGES}

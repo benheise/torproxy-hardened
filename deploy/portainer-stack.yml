@@ -40,7 +40,8 @@ services:
       # - "${TORPROXY_LAN_IP:?set TORPROXY_LAN_IP to this host's LAN IPv4 address}:9050:9050"
     volumes:
       - arti-data:/var/lib/arti
-      # Bridges (optional): create /opt/torproxy/bridges.toml on the host first
+      # Bridges (optional; needs the bridges image, tag "bridges" or its digest):
+      # create /opt/torproxy/bridges.toml on the host first
       # with sudoedit, so root owns it, and chmod 0644 (format in arti.toml); a
       # file owned by any other user makes Arti exit with "Bad owner". Then
       # uncomment. create_host_path: false makes a missing file fail the deploy

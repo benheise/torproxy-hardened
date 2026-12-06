@@ -3,14 +3,18 @@
 # a test registry with the same code.
 #
 #   ci/publish.sh index            create the index from $SCANS/scan-*/digest,
-#                                  tagged sha-<commit> only (a candidate)
+#                                  tagged sha-<commit>[-bridges] only (a candidate)
 #   ci/publish.sh sign DIGEST      sign the index and each platform image;
 #                                  attest each platform's SBOM and vuln report
 #   ci/publish.sh promote DIGEST   verify everything as a consumer would, then
-#                                  tag latest, arti-<version>, <YYYY-MM-DD> and
-#                                  check that every tag resolves to DIGEST
+#                                  move the variant's tags and check that every
+#                                  tag resolves to DIGEST:
+#                                    default: latest, arti-<version>, <YYYY-MM-DD>
+#                                    bridges: bridges, bridges-arti-<version>,
+#                                             bridges-<YYYY-MM-DD>
 #
 # Env: IMAGE (registry/name, no tag), SHA (commit), SOURCE (repository URL),
+#      VARIANT (default | bridges; default: default),
 #      SCANS (default: scans), VERIFIED_DIR (default: verified),
 #      GITHUB_OUTPUT (set by Actions; outputs are also printed).
 # Test only: TEST_SIGNING_KEY and TEST_PUBLIC_KEY sign and verify with a key
@@ -21,6 +25,12 @@ cmd=${1:?usage: publish.sh index | sign DIGEST | promote DIGEST}
 : "${IMAGE:?IMAGE is required}"
 scans=${SCANS:-scans}
 root=$(cd "$(dirname "$0")/.." && pwd)
+variant=${VARIANT:-default}
+case $variant in
+  default) suffix=""; prefix=""; floating=latest ;;
+  bridges) suffix="-bridges"; prefix="bridges-"; floating=bridges ;;
+  *) echo "::error::unknown VARIANT $variant" >&2; exit 1 ;;
+esac
 
 out() { [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "$1" >> "$GITHUB_OUTPUT"; echo "$1"; }
 die() { echo "::error::$*" >&2; exit 1; }
@@ -45,12 +55,14 @@ case $cmd in
     mapfile -t digests < <(platform_digests)
     [[ ${#digests[@]} -gt 0 ]] || die "no platform scans found in $scans"
     short=${SHA:0:12}
+    desc="Arti Tor SOCKS5 proxy on Chainguard glibc-dynamic"
+    [[ $variant == bridges ]] && desc="$desc, with bridges and lyrebird"
     docker buildx imagetools create \
       --annotation "index:org.opencontainers.image.source=$SOURCE" \
       --annotation "index:org.opencontainers.image.revision=$SHA" \
-      --annotation "index:org.opencontainers.image.description=Arti Tor SOCKS5 proxy on Chainguard glibc-dynamic" \
-      --tag "$IMAGE:sha-$short" "${digests[@]/#/$IMAGE@}"
-    digest=$(digest_of "$IMAGE:sha-$short")
+      --annotation "index:org.opencontainers.image.description=$desc" \
+      --tag "$IMAGE:sha-$short$suffix" "${digests[@]/#/$IMAGE@}"
+    digest=$(digest_of "$IMAGE:sha-$short$suffix")
     [[ "$digest" == sha256:* ]] || die "could not read the index digest"
     # The index must reference exactly the images that were tested and scanned.
     listed=$(docker buildx imagetools inspect "$IMAGE@$digest" --raw | jq -r '.manifests[].digest' | sort)
@@ -76,16 +88,16 @@ case $cmd in
       "$root/scripts/verify-image.sh" "$IMAGE@$digest" "${VERIFIED_DIR:-verified}"
     arti=$(sed -n 's/^ARG ARTI_VERSION=//p' "$root/Dockerfile")
     [[ -n "$arti" ]] || die "ARTI_VERSION not found in the Dockerfile"
-    tags=(latest "arti-$arti" "$(date -u +%F)")
+    tags=("$floating" "${prefix}arti-$arti" "${prefix}$(date -u +%F)")
     args=()
     for t in "${tags[@]}"; do args+=(--tag "$IMAGE:$t"); done
     docker buildx imagetools create "${args[@]}" "$IMAGE@$digest"
-    for t in "${tags[@]}" "sha-${SHA:0:12}"; do
+    for t in "${tags[@]}" "sha-${SHA:0:12}$suffix"; do
       got=$(digest_of "$IMAGE:$t")
       [[ "$got" == "$digest" ]] || die "$IMAGE:$t resolves to $got, not the signed digest $digest"
       echo "publish.sh: $IMAGE:$t -> $digest"
     done
-    out "tags=${tags[*]} sha-${SHA:0:12}"
+    out "tags=${tags[*]} sha-${SHA:0:12}$suffix"
     ;;
 
   *) die "unknown command $cmd" ;;

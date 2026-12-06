@@ -137,8 +137,26 @@ else
 fi
 docker stop -t 10 "$main" >/dev/null
 
-# --- bridges: arti launches lyrebird ------------------------------------------
-# TEST-NET addresses: nothing connects; this only proves the PT launch path.
+# --- bridges -------------------------------------------------------------------
+variant=$(docker image inspect "$image" --format '{{index .Config.Labels "dev.torproxy.variant"}}')
+case $variant in
+  bridges) ;;
+  default)
+    if docker run --rm --entrypoint /usr/bin/lyrebird "$image" -version >/dev/null 2>&1; then
+      fail "default variant contains /usr/bin/lyrebird"
+    else
+      pass "default variant has no lyrebird"
+    fi
+    echo
+    if (( failures )); then echo "smoke test: $failures check(s) failed"; exit 1; fi
+    echo "smoke test: all checks passed (default variant)"
+    exit 0
+    ;;
+  *) fail "unknown image variant label '$variant'"; exit 1 ;;
+esac
+
+# Bridges variant: arti launches lyrebird. TEST-NET addresses: nothing
+# connects; this only proves the PT launch path.
 cat > "$tmp/bridges.toml" <<'EOF'
 [bridges]
 enabled = true
@@ -181,4 +199,4 @@ fi
 
 echo
 if (( failures )); then echo "smoke test: $failures check(s) failed"; exit 1; fi
-echo "smoke test: all checks passed"
+echo "smoke test: all checks passed (bridges variant)"
