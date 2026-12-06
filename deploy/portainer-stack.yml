@@ -1,17 +1,18 @@
 # Portainer stack for torproxy (Raspberry Pi 5 or any arm64/amd64 Docker host).
 #
 # Portainer: Stacks > Add stack > name "torproxy" > Web editor > paste this >
-# replace the digest below > Deploy the stack.
+# replace REPLACE_WITH_DIGEST below > Deploy the stack.
 #
 # Update: verify the new digest (scripts/verify-image.sh), replace it here in
 # the stack's Editor tab, then Update the stack. Keep the previous digest for
 # rollback.
 services:
   torproxy:
-    # The multi-platform index digest you verified. Docker picks the arm64 or
-    # amd64 image from it. Pinning a digest (not a tag) means Portainer can only
-    # ever run the exact image you checked.
-    image: ghcr.io/benheise/torproxy-hardened@sha256:REPLACE_WITH_VERIFIED_INDEX_DIGEST
+    # The multi-platform index digest you verified, including the "sha256:"
+    # prefix: ghcr.io/benheise/torproxy-hardened@sha256:0123…cdef
+    # Docker picks the arm64 or amd64 image from it. Pinning a digest (not a
+    # tag) means Portainer can only ever run the exact image you checked.
+    image: ghcr.io/benheise/torproxy-hardened@REPLACE_WITH_DIGEST
     container_name: torproxy
     restart: unless-stopped
     read_only: true
@@ -19,12 +20,24 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 128
+    # Keep a busy or flooded proxy from starving Pi-hole and the other stacks.
+    # Arti's own memory quota is 256 MiB; the limit leaves room for memory it
+    # doesn't track. If the host runs out anyway, the kernel kills this first.
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 2
+    oom_score_adj: 500
     ports:
+      # Explicit IPv4 addresses only: a bare "9050:9050" also listens on every
+      # IPv6 address, where the LAN firewall can't filter it.
       # Loopback: for clients running on this host outside Docker.
-      # LAN clients: use this host's LAN address instead of 127.0.0.1 and
-      # restrict the port at the firewall. Containers that join the
-      # "torproxy" network need no published port at all.
       - "127.0.0.1:9050:9050"
+      # LAN clients: install deploy/lan-firewall/ FIRST (Arti has no client
+      # allow-list and Docker's published ports bypass ufw), then set
+      # TORPROXY_LAN_IP in this stack's environment variables to the host's
+      # LAN address and uncomment. Containers that join the "torproxy"
+      # network need no published port at all.
+      # - "${TORPROXY_LAN_IP:?set TORPROXY_LAN_IP to this host's LAN IPv4 address}:9050:9050"
     volumes:
       - arti-data:/var/lib/arti
       # Bridges (optional): create /opt/torproxy/bridges.toml on the host first

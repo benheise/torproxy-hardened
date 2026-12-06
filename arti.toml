@@ -11,6 +11,15 @@ port_info_file = "/var/lib/arti/public/port_info.json"
 [logging]
 console = "info"
 
+[system]
+# Tracked-memory ceiling. The default ("auto") is derived from the host's RAM
+# or the container's cgroup limit: about 5.9 GiB on an 8 GB Raspberry Pi with
+# no limit set, far more than a proxy sharing the host with Pi-hole should get.
+# Arti doesn't track all of its memory, so keep this well under the container
+# limit (compose.yaml and the Portainer stack set 512m). Override with a file
+# in /etc/arti/arti.d/ if you run it on a larger, dedicated host.
+memory.max = "256 MiB"
+
 # Bridges: mount a file such as /etc/arti/arti.d/bridges.toml, owned by root
 # (or UID 65532) and not group/world-writable, or Arti exits with "Bad owner".
 # Contents:

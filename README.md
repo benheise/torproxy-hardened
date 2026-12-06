@@ -30,6 +30,7 @@ CI publishes signed images to `ghcr.io/<owner>/<repo>` (see [CI](#ci)). Verify, 
 scripts/verify-image.sh ghcr.io/<owner>/<repo>:latest
 docker run -d --name torproxy --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 \
+  --memory 512m --memory-swap 512m --cpus 2 --oom-score-adj 500 \
   -v arti-data:/var/lib/arti -p 127.0.0.1:9050:9050 ghcr.io/<owner>/<repo>:latest
 ```
 
@@ -37,7 +38,9 @@ To build and run locally instead: `docker compose up -d` (uses `compose.yaml`). 
 
 Point clients at `socks5h://127.0.0.1:9050`. Use the `socks5h` form (hostname sent to the proxy) so DNS resolution happens inside Tor. This image has no DNS port. A client that resolves names itself and hands the proxy an IP address leaks those lookups outside Tor.
 
-Publish 9050 only to loopback or a private network. Arti logs a warning that it listens on a non-local address. That is expected inside a container, but anything that can reach the published port can use your Tor client.
+Publish 9050 on explicit IPv4 addresses only (`127.0.0.1:9050:9050`, plus the host's LAN address if needed), never as a bare port: that also listens on every IPv6 address. Arti logs a warning that it listens on a non-local address. That is expected inside a container, but anything that can reach the published port can use your Tor client. Arti has no client allow-list, and Docker's published ports bypass ufw, so before you open the port to LAN clients, install the `DOCKER-USER` allow-list in [`deploy/lan-firewall/`](deploy/lan-firewall/).
+
+The memory and CPU limits keep a busy or flooded proxy from starving other services on the host. `arti.toml` caps Arti's tracked memory at 256 MiB (the default, "auto", sized itself to about 5.9 GiB on an 8 GB Raspberry Pi), and the container limit leaves room for memory Arti doesn't track. `--oom-score-adj 500` makes the kernel kill this container before anything else if the host still runs out.
 
 The `/var/lib/arti` volume holds guard state and the directory cache. Keep it across restarts. A named volume gets the right ownership automatically. A bind mount must be owned by 65532:65532 with mode 0700.
 
@@ -122,7 +125,7 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 | Build (amd64 and arm64, native runners) | build, smoke test, scan, gate; nothing pushed | fresh build pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
 | Publish | — | index, sign, attest, verify, then move tags |
 
-The smoke test (`ci/smoke-test.sh`) runs the image read-only with no capabilities, checks the user, stop signal, missing shell, version label, SOCKS5 handshake, clean stop, restart and the lyrebird launch for bridges. In CI (`REQUIRE_TOR=1`) it also waits for a real Tor bootstrap and requires `IsTor: true` both from the in-container healthcheck and from a host client over `socks5h`. The host client gets three tries, each with a new SOCKS username so Arti builds a fresh circuit: one bad exit is not an image defect, but a broken image fails every try.
+The smoke test (`ci/smoke-test.sh`) runs the image read-only with no capabilities and the same memory, CPU and OOM settings as the stack, checks the memory quota, the user, stop signal, missing shell, version label, SOCKS5 handshake, clean stop, restart and the lyrebird launch for bridges. In CI (`REQUIRE_TOR=1`) it also waits for a real Tor bootstrap and requires `IsTor: true` both from the in-container healthcheck and from a host client over `socks5h`. The host client gets three tries, each with a new SOCKS username so Arti builds a fresh circuit: one bad exit is not an image defect, but a broken image fails every try.
 
 The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from Trivy or Grype that has a fix. Unfixed findings are reported but don't fail. To accept a finding, add it to `ci/allowlist.txt` with an expiry date and a reason; expired entries stop applying.
 

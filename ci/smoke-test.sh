@@ -33,7 +33,10 @@ trap cleanup EXIT
 
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; failures=$((failures + 1)); }
-hardened=(--read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128)
+# Same limits as compose.yaml and the Portainer stack, so CI proves Arti
+# bootstraps inside them.
+hardened=(--read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128
+  --memory 512m --memory-swap 512m --cpus 2 --oom-score-adj 500)
 
 # --- image metadata -----------------------------------------------------------
 user=$(docker image inspect "$image" --format '{{.Config.User}}')
@@ -60,11 +63,14 @@ fi
 sleep 5
 state=$(docker inspect "$main" --format '{{.State.Status}}')
 if [[ "$state" == running ]]; then
-  pass "runs with a read-only rootfs, no capabilities and no-new-privileges"
+  pass "runs with a read-only rootfs, no capabilities, no-new-privileges and a 512m limit"
 else
   fail "container is '$state' after start"; docker logs --tail 30 "$main" || true
   exit 1
 fi
+
+quota=$(docker logs "$main" 2>&1 | sed -n 's/.*Memory quota tracking initialised \(max=[^ ]*\).*/\1/p' | sed -n 1p || true)
+if [[ "$quota" == "max=256" ]]; then pass "Arti memory quota max=256 MiB"; else fail "Arti memory quota is '${quota:-not logged}', expected max=256 MiB"; fi
 
 puser=$(docker top "$main" -o pid,user,args 2>/dev/null | awk 'NR > 1 && $3 ~ /arti$/ {print $2}' | sed -n 1p || true)
 if [[ "$puser" == 65532 ]]; then pass "arti runs as UID 65532"; else fail "arti runs as '$puser'"; fi

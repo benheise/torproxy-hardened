@@ -1,0 +1,13 @@
+# /etc/default/torproxy-lan-firewall (root:root, 0644)
+#
+# Client IPv4 addresses or CIDRs allowed to use the SOCKS port from the LAN,
+# space-separated. Everything else arriving on IFACE for PORT is dropped.
+# Prefer single addresses (give those clients DHCP reservations) over a whole
+# subnet: every device in an allowed range can use your Tor client.
+ALLOW="192.168.1.20 192.168.1.21"
+
+# LAN interface on the Docker host (Raspberry Pi 5 wired: eth0; Wi-Fi: wlan0).
+IFACE=eth0
+
+# Published SOCKS port.
+PORT=9050
