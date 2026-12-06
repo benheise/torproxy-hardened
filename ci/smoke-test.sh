@@ -8,6 +8,9 @@
 #                     the published SOCKS5 port (CI sets this)
 #   TOR_TIMEOUT=300   seconds to wait for the bootstrap
 set -euo pipefail
+# Pipelines here never end in a reader that can exit early (head, grep -q):
+# under pipefail the writer's SIGPIPE (status 141) would fail the pipeline,
+# depending only on timing. Use sed -n 1p, or capture output and match it.
 
 image=${1:?usage: smoke-test.sh IMAGE}
 require_tor=${REQUIRE_TOR:-0}
@@ -45,7 +48,7 @@ else
 fi
 
 label=$(docker image inspect "$image" --format '{{index .Config.Labels "dev.torproxy.arti.version"}}')
-ver=$(docker run --rm --entrypoint /usr/bin/arti "$image" --version 2>/dev/null | sed -n 's/^Arti //p' | head -1 || true)
+ver=$(docker run --rm --entrypoint /usr/bin/arti "$image" --version 2>/dev/null | sed -n 's/^Arti //p' | sed -n 1p || true)
 if [[ -n "$label" && "$ver" == "$label" ]]; then pass "arti $ver matches the image label"; else fail "arti '$ver' does not match label '$label'"; fi
 
 # --- hardened start -----------------------------------------------------------
@@ -62,10 +65,10 @@ else
   exit 1
 fi
 
-puser=$(docker top "$main" -o pid,user,args 2>/dev/null | awk 'NR > 1 && $3 ~ /arti$/ {print $2}' | head -1 || true)
+puser=$(docker top "$main" -o pid,user,args 2>/dev/null | awk 'NR > 1 && $3 ~ /arti$/ {print $2}' | sed -n 1p || true)
 if [[ "$puser" == 65532 ]]; then pass "arti runs as UID 65532"; else fail "arti runs as '$puser'"; fi
 
-port=$(docker port "$main" 9050/tcp | head -1 | sed 's/.*://')
+port=$(docker port "$main" 9050/tcp | sed -n '1s/.*://p')
 greeting=$(python3 - "$port" 2>/dev/null <<'PY'
 import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
@@ -140,11 +143,13 @@ if ! docker run -d --name "$bridge" "${hardened[@]}" -v "$vol-br:/var/lib/arti" 
   echo "bridge test container did not start"
 fi
 for _ in $(seq 1 30); do
-  if docker logs "$bridge" 2>&1 | grep -q 'Successfully launched PT'; then launched=1; break; fi
+  logs=$(docker logs "$bridge" 2>&1 || true)
+  if [[ "$logs" == *'Successfully launched PT'* ]]; then launched=1; break; fi
   [[ "$(docker inspect "$bridge" --format '{{.State.Status}}' 2>/dev/null)" == running ]] || break
   sleep 1
 done
-if (( launched )) && docker top "$bridge" -o pid,user,args 2>/dev/null | grep -q '/usr/bin/lyrebird'; then
+procs=$(docker top "$bridge" -o pid,user,args 2>/dev/null || true)
+if (( launched )) && [[ "$procs" == *'/usr/bin/lyrebird'* ]]; then
   pass "bridges config starts lyrebird as a managed transport"
 else
   fail "lyrebird not started for bridges"; docker logs --tail 20 "$bridge" || true
