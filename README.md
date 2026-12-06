@@ -130,6 +130,8 @@ scripts/bump-versions.sh           # current vs latest: Arti, lyrebird and every
 scripts/bump-versions.sh --apply   # rewrite the Arti and lyrebird ARG pins, then rebuild and re-scan
 ```
 
+`.github/workflows/bump.yml` runs this every Tuesday. When there is a newer Arti or lyrebird, it commits the new pins to a `bump/…` branch, opens a pull request, and starts the build workflow on that branch. Arti's security fixes are tracked as TROVE entries, which rarely get a CVE or GHSA ID, so the vulnerability gate can't tell that Arti is outdated; following releases is the only signal. Before merging a bump, read the [Arti changelog](https://gitlab.torproject.org/tpo/core/arti/-/blob/main/CHANGELOG.md) for TROVE entries and breaking changes. Opening the pull request needs **Settings > Actions > General > Workflow permissions > Allow GitHub Actions to create and approve pull requests**; without it, the job opens an issue with a link to create the pull request instead.
+
 When you bump lyrebird, check whether its `go.mod` already includes the `LYREBIRD_DEP_BUMPS` versions, and remove entries that are no longer needed. The govulncheck gate fails the build if a needed bump is missing.
 
 The Chainguard base images use the free `:latest` tags, which are rebuilt continuously. CI resolves and verifies them on every run (see Supply chain) and rebuilds weekly to pick up base fixes.

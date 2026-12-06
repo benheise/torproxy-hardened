@@ -1,0 +1,107 @@
+# Weekly check for new Arti and lyrebird releases.
+#
+# Tor tracks Arti's security fixes as TROVE entries, which rarely get a CVE or
+# GHSA ID, so the vulnerability gate can't tell that Arti is outdated; only
+# following releases does. When scripts/bump-versions.sh finds a newer
+# version, this job commits the new pins to a branch (through the API, so the
+# commit is signed by GitHub), opens a pull request, and starts the build
+# workflow on that branch: pull requests opened with GITHUB_TOKEN don't
+# trigger workflows by themselves, but a workflow_dispatch run does, and its
+# checks attach to the branch's commit, which is what the PR's required
+# checks look at.
+#
+# Opening the PR needs Settings > Actions > General > Workflow permissions >
+# "Allow GitHub Actions to create and approve pull requests". Without it, the
+# job opens an issue with a link to create the PR instead.
+name: bump
+
+on:
+  schedule:
+    # Tuesdays, after the Monday rebuild.
+    - cron: "41 6 * * 2"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Check for new Arti and lyrebird releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the branch and commit the new pins
+      pull-requests: write # open the pull request
+      issues: write # fallback when Actions may not open pull requests
+      actions: write # start the build workflow on the branch
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check versions
+        id: check
+        run: |
+          scripts/bump-versions.sh --apply | tee report.txt
+          if git diff --quiet -- Dockerfile; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          arti=$(sed -n 's/^ARG ARTI_VERSION=//p' Dockerfile)
+          lyre=$(sed -n 's/^ARG LYREBIRD_VERSION=//p' Dockerfile)
+          {
+            echo "changed=true"
+            echo "branch=bump/arti-$arti-lyrebird-$lyre"
+            echo "title=build: Arti $arti, lyrebird $lyre"
+          } >> "$GITHUB_OUTPUT"
+          git diff -- Dockerfile
+
+      - name: Commit, open a pull request and start the build
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          TITLE: ${{ steps.check.outputs.title }}
+          BASE_SHA: ${{ github.sha }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          if gh api "repos/$GH_REPO/git/ref/heads/$BRANCH" >/dev/null 2>&1; then
+            echo "Branch $BRANCH already exists; nothing to do."
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$BASE_SHA" >/dev/null
+          blob=$(gh api "repos/$GH_REPO/contents/Dockerfile?ref=$BASE_SHA" --jq .sha)
+          gh api -X PUT "repos/$GH_REPO/contents/Dockerfile" -f branch="$BRANCH" -f sha="$blob" \
+            -f message="$TITLE" -f content="$(base64 -w0 Dockerfile)" >/dev/null
+          {
+            echo "Automated version bump from \`scripts/bump-versions.sh --apply\`."
+            echo
+            echo '```'
+            cat report.txt
+            echo '```'
+            echo
+            echo "Before merging:"
+            echo "- Read the [Arti changelog](https://gitlab.torproject.org/tpo/core/arti/-/blob/main/CHANGELOG.md) for TROVE entries (security fixes) and breaking changes."
+            echo "- If lyrebird changed, check whether its \`go.mod\` already includes the \`LYREBIRD_DEP_BUMPS\` versions and drop entries that are no longer needed."
+            echo "- The build workflow runs on this branch (started by the bump workflow); its checks show on this PR."
+          } > body.md
+          if gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file body.md; then
+            :
+          else
+            echo "::warning::Could not open a pull request (Actions may not be allowed to create pull requests); opening an issue instead."
+            {
+              cat body.md
+              echo
+              echo "Create the pull request: $SERVER/$GH_REPO/compare/main...$BRANCH?expand=1"
+            } > issue.md
+            gh issue create --title "$TITLE (pull request needed)" --body-file issue.md
+          fi
+          gh workflow run build.yml --ref "$BRANCH"
