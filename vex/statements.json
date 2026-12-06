@@ -1,0 +1,16 @@
+{
+  "author": "torproxy-hardened maintainers",
+  "statements": [
+    {
+      "vulnerability": {
+        "name": "CVE-2023-49092",
+        "aliases": ["GHSA-c38w-74pg-36hr", "RUSTSEC-2023-0071"]
+      },
+      "subcomponents": ["pkg:cargo/rsa@0.9.10"],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The Marvin attack recovers an RSA private key by timing private-key operations. Arti runs here only as a Tor client: it uses RSA to verify relay and directory-authority signatures (public-key operations) and holds no RSA private key, so there is no private-key operation to time. The RSA private-key code in tor-llcrypto is used by relay functionality, which this image does not include.",
+      "reviewed": "2026-12-06"
+    }
+  ]
+}
