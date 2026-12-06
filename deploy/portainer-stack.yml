@@ -3,9 +3,10 @@
 # Portainer: Stacks > Add stack > name "torproxy" > Web editor > paste this >
 # replace REPLACE_WITH_DIGEST below > Deploy the stack.
 #
-# Update: verify the new digest (scripts/verify-image.sh), replace it here in
-# the stack's Editor tab, then Update the stack. Keep the previous digest for
-# rollback.
+# Update: deploy/pi-updater/ does this daily (verify the new digest, redeploy
+# through the Portainer API, roll back if unhealthy). By hand: verify the new
+# digest (scripts/verify-image.sh), replace it here in the stack's Editor tab,
+# then Update the stack. Keep the previous digest for rollback.
 services:
   torproxy:
     # The multi-platform index digest you verified, including the "sha256:"

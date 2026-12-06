@@ -46,7 +46,9 @@ docker run -d --name torproxy --restart unless-stopped \
 
 To build and run locally instead: `docker compose up -d` (uses `compose.yaml`). For a Portainer stack, paste `deploy/portainer-stack.yml` into the web editor and replace the digest.
 
-Point clients at `socks5h://127.0.0.1:9050`. Use the `socks5h` form (hostname sent to the proxy) so DNS resolution happens inside Tor. This image has no DNS port. A client that resolves names itself and hands the proxy an IP address leaks those lookups outside Tor.
+Point clients at `socks5h://127.0.0.1:9050`. Use the `socks5h` form (hostname sent to the proxy) so DNS resolution happens inside Tor. This image has no DNS port. A client that resolves names itself and hands the proxy an IP address leaks those lookups outside Tor, to your resolver and its upstream. Give each engagement or tool its own SOCKS username (`socks5h://eng-acme:x@HOST:9050`): Arti keeps streams with different credentials on different circuits, but all tools on one machine otherwise share them. [`docs/clients.md`](docs/clients.md) has per-client settings, and `scripts/dns-leak-canary.sh` checks any client for DNS leaks against Pi-hole.
+
+To keep a Portainer stack on the newest verified image, install the daily verify-and-update timer in [`deploy/pi-updater/`](deploy/pi-updater/). It verifies signatures and attestations before redeploying, and rolls back if the new container doesn't become healthy.
 
 Publish 9050 on explicit IPv4 addresses only (`127.0.0.1:9050:9050`, plus the host's LAN address if needed), never as a bare port: that also listens on every IPv6 address. Arti logs a warning that it listens on a non-local address. That is expected inside a container, but anything that can reach the published port can use your Tor client. Arti has no client allow-list, and Docker's published ports bypass ufw, so before you open the port to LAN clients, install the `DOCKER-USER` allow-list in [`deploy/lan-firewall/`](deploy/lan-firewall/).
 
