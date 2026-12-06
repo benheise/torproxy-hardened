@@ -11,9 +11,19 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 128
+    # Resource limits: keep a busy or flooded proxy from starving other
+    # services on the host. Arti's own memory quota (arti.toml) is 256 MiB;
+    # the container limit leaves room for memory Arti doesn't track. If the
+    # host runs out of memory anyway, the kernel kills this container first.
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 2
+    oom_score_adj: 500
     ports:
-      # Publish to loopback or a private interface only: anything that can
-      # reach this port can use your Tor client.
+      # Publish on explicit IPv4 addresses only. Anything that can reach this
+      # port can use your Tor client: Arti has no client allow-list, and
+      # Docker's published ports bypass ufw. A bare "9050:9050" also listens
+      # on every IPv6 address. For LAN clients, see deploy/lan-firewall/.
       - "127.0.0.1:9050:9050"
     volumes:
       # Keeps guard selection and the directory cache across restarts.

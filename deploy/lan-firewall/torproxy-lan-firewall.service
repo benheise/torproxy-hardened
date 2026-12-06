@@ -1,0 +1,17 @@
+[Unit]
+Description=Allow only listed LAN clients to reach torproxy's SOCKS port (DOCKER-USER)
+Documentation=https://github.com/benheise/torproxy-hardened/tree/main/deploy/lan-firewall
+# Install the rules before Docker starts, so the published port is never
+# reachable unfiltered at boot, and re-apply them whenever Docker restarts.
+Before=docker.service
+PartOf=docker.service
+ConditionPathExists=/etc/default/torproxy-lan-firewall
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/default/torproxy-lan-firewall
+ExecStart=/usr/local/sbin/torproxy-lan-firewall.sh apply
+
+[Install]
+WantedBy=docker.service multi-user.target

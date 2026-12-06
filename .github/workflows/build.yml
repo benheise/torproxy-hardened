@@ -54,7 +54,7 @@ jobs:
         run: docker run --rm -i "$HADOLINT_IMAGE" hadolint - < Dockerfile
 
       - name: shellcheck
-        run: shellcheck -S warning ci/*.sh scripts/*.sh
+        run: shellcheck -S warning ci/*.sh scripts/*.sh deploy/*/*.sh
 
       - name: Healthcheck vet and tests
         run: >-
