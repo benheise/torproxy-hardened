@@ -27,7 +27,7 @@ ARG WITH_BRIDGES=0
 
 # Arti from crates.io, built with --locked (dependency tree pinned by the
 # release's Cargo.lock; crate checksums verified by cargo).
-ARG ARTI_VERSION=2.8.0
+ARG ARTI_VERSION=2.9.0
 ARG CARGO_AUDITABLE_VERSION=0.7.7
 # lyrebird (maintained successor of obfs4proxy): tag 0.10.1 = commit 0332f937,
 # fetched through the Go module proxy and verified against sum.golang.org.
