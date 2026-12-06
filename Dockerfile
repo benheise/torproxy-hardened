@@ -17,15 +17,16 @@ ARG RUNTIME_BASE=cgr.dev/chainguard/glibc-dynamic:latest
 # release's Cargo.lock; crate checksums verified by cargo).
 ARG ARTI_VERSION=2.8.0
 ARG CARGO_AUDITABLE_VERSION=0.7.7
-# lyrebird (maintained successor of obfs4proxy): tag 0.10.0 = commit 59ac7e40,
+# lyrebird (maintained successor of obfs4proxy): tag 0.10.1 = commit 0332f937,
 # fetched through the Go module proxy and verified against sum.golang.org.
-ARG LYREBIRD_VERSION=0.10.0
-ARG LYREBIRD_MODULE_VERSION=v0.0.0-20261104192811-59ac7e400c38
-# Lyrebird 0.10.0 pins dependencies with advisories that govulncheck reports
-# as reachable: GO-2026-6603/6610/6611/6612/6617 (x/net), GO-2026-5932
-# (x/crypto), GO-2026-6865 (klauspost/compress), GO-2026-6888 (brotli).
-# Bump them at build time; drop entries once upstream lyrebird includes them.
-ARG LYREBIRD_DEP_BUMPS="golang.org/x/net@v0.63.0 golang.org/x/crypto@v0.59.0 github.com/klauspost/compress@v1.20.5 github.com/andybalholm/brotli@v1.3.0"
+ARG LYREBIRD_VERSION=0.10.1
+ARG LYREBIRD_MODULE_VERSION=v0.0.0-20261201155143-0332f937b740
+# Dependencies bumped past lyrebird's own pins, at build time. pion/dtls/v3
+# (via snowflake): lyrebird 0.10.1 pins v3.1.13, but GHSA-hhpj-h56m-9f2p
+# (critical) and GHSA-cqhp-ggp7-58qj (high) are fixed only in v3.1.14. They
+# have no GO- IDs yet, so govulncheck can't see them; Trivy and Grype do.
+# Drop entries once upstream lyrebird includes them.
+ARG LYREBIRD_DEP_BUMPS="github.com/pion/dtls/v3@v3.1.16"
 # Fail the build if govulncheck finds reachable vulnerabilities in the Go
 # binaries. Override only deliberately: --build-arg GOVULNCHECK=0
 ARG GOVULNCHECK=1
