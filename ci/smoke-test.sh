@@ -7,6 +7,7 @@
 #                     pass and check.torproject.org must report IsTor through
 #                     the published SOCKS5 port (CI sets this)
 #   TOR_TIMEOUT=300   seconds to wait for the bootstrap
+#   HOST_ATTEMPTS=3   tries for the host-side IsTor check, each on a new circuit
 set -euo pipefail
 # Pipelines here never end in a reader that can exit early (head, grep -q):
 # under pipefail the writer's SIGPIPE (status 141) would fail the pipeline,
@@ -87,8 +88,25 @@ if [[ "$require_tor" == 1 ]]; then
   done
   if [[ "$hc" == healthy:* ]]; then
     pass "Tor bootstrap and in-container healthcheck ($hc, ${SECONDS}s)"
-    istor=$(curl -sS --max-time 60 --socks5-hostname "127.0.0.1:$port" https://check.torproject.org/api/ip | jq -r '.IsTor' || true)
-    if [[ "$istor" == true ]]; then pass "host client via socks5h reports IsTor=true"; else fail "host client via socks5h: IsTor='$istor'"; fi
+    # One bad exit or a dropped circuit is not an image defect, so the host
+    # client gets up to HOST_ATTEMPTS tries. Each try uses a new SOCKS username:
+    # Arti isolates streams by credentials, so every attempt builds a fresh
+    # circuit (and usually a different exit). A broken image fails all of them.
+    attempts=${HOST_ATTEMPTS:-3}; istor=""; tries=0
+    for ((i = 1; i <= attempts; i++)); do
+      tries=$i
+      body=$(curl -sS --max-time 60 -x "socks5h://smoke-$suffix-$i:x@127.0.0.1:$port" \
+        https://check.torproject.org/api/ip 2>"$tmp/curl.err") || true
+      istor=$(jq -r '.IsTor' <<<"$body" 2>/dev/null || true)
+      if [[ "$istor" == true ]]; then break; fi
+      echo "      attempt $i/$attempts failed: $(tr '\n' ' ' < "$tmp/curl.err" | cut -c1-200) ${body:0:200}"
+      if (( i < attempts )); then sleep 5; fi
+    done
+    if [[ "$istor" == true ]]; then
+      pass "host client via socks5h reports IsTor=true (attempt $tries/$attempts)"
+    else
+      fail "host client via socks5h: IsTor='$istor' after $attempts isolated attempts"
+    fi
   else
     fail "no Tor connectivity within ${tor_timeout}s: $hc"
     docker logs --tail 30 "$main" || true

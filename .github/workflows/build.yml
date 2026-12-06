@@ -175,11 +175,26 @@ jobs:
           echo "$ARCH" > scan/platform
           if [ -n "$DIGEST" ]; then echo "$DIGEST" > scan/digest; fi
 
+      # Strict gate first. If it blocks, scan the image users run today and
+      # fail only on findings that image doesn't already have: a candidate that
+      # is no worse must ship, or the gate keeps the older image live and
+      # freezes every base-image and Arti update behind one finding.
       - name: Vulnerability gate
         id: gate
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         continue-on-error: true
-        run: ci/gate.sh scan
+        env:
+          PUBLISHED: ${{ steps.name.outputs.image }}:latest
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if ci/gate.sh scan; then exit 0; fi
+          echo "Strict gate blocked; comparing with the published $PUBLISHED (linux/$ARCH)"
+          if ! docker pull -q --platform "linux/$ARCH" "$PUBLISHED"; then
+            echo "::warning::No published image to compare with; the strict gate applies."
+            exit 1
+          fi
+          ci/scan.sh "$PUBLISHED" baseline
+          BASELINE=baseline ci/gate.sh scan
 
       - name: Job summary
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
@@ -227,8 +242,15 @@ jobs:
       - name: Enforce vulnerability gate
         if: ${{ !cancelled() && steps.gate.outcome == 'failure' }}
         run: |
-          echo "::error::Fixable HIGH/CRITICAL findings; see the job summary. Waivers go in ci/allowlist.txt."
+          echo "::error::New fixable HIGH/CRITICAL findings; see the job summary. Waivers go in ci/allowlist.txt."
           exit 1
+
+      - name: Warn on inherited findings
+        if: ${{ !cancelled() && steps.gate.outcome == 'success' }}
+        run: |
+          if [ "$(cat scan/gate.txt 2>/dev/null)" = pass-no-regression ]; then
+            echo "::warning::Fixable HIGH/CRITICAL findings remain (also in the published image); see the job summary."
+          fi
 
   publish:
     name: Sign, attest and publish
@@ -343,3 +365,41 @@ jobs:
           path: verified/
           if-no-files-found: warn
           retention-days: 90
+
+  # A failed main or scheduled run means `latest` is not being updated, so it
+  # must not be silent: open (or comment on) a tracking issue, which notifies
+  # the repository's watchers, and close it when a later run succeeds.
+  alert:
+    name: Report main-branch status
+    needs: [lint, build, publish]
+    if: ${{ always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write # open, comment on and close the tracking issue
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Open, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Main build is failing: latest is not being updated"
+          num=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [[ " $RESULTS " == *" failure "* ]]; then
+            body="The $EVENT run failed: $RUN_URL (job results: $RESULTS). Until a run passes, the \`latest\` tag stays on the previous image."
+            if [[ -n "$num" ]]; then
+              gh issue comment "$num" --body "$body"
+            else
+              gh issue create --title "$title" --body "$body"
+            fi
+          elif [[ -n "$num" ]]; then
+            gh issue close "$num" --comment "Resolved: $RUN_URL passed and published."
+          fi

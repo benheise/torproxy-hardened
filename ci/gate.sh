@@ -2,20 +2,34 @@
 # Vulnerability gate over ci/scan.sh output.
 #
 #   ci/gate.sh OUTDIR [ALLOWLIST]
+#   BASELINE=DIR ci/gate.sh OUTDIR     no-regression mode (see below)
 #
 # Fails (exit 1) on any HIGH or CRITICAL finding from Trivy or Grype that has
 # a fix available, unless the ID is in the allowlist (default
 # ci/allowlist.txt next to this script) with an expiry date in the future.
 # Unfixed findings are reported but do not fail the gate. Writes
-# OUTDIR/summary.md for the CI job summary.
+# OUTDIR/summary.md for the CI job summary, and OUTDIR/gate.txt with the
+# result (pass, pass-no-regression or fail).
+#
+# No-regression mode: BASELINE is a ci/scan.sh output directory for the image
+# that is currently published (same platform). When it is set, the gate still
+# reports every blocking finding, but fails only on findings the published
+# image does not already have. A candidate that is no worse than what users
+# run today must be able to ship, or a gate meant to keep images clean ends up
+# keeping the older, more vulnerable image live (and freezes base-image and
+# Arti updates with it).
 set -euo pipefail
 
 out=${1:?usage: gate.sh OUTDIR [ALLOWLIST]}
 allowlist=${2:-$(dirname "$0")/allowlist.txt}
+baseline=${BASELINE:-}
 today=$(date -u +%F)
 
 for f in trivy.json grype.json; do
   [[ -s "$out/$f" ]] || { echo "gate.sh: missing $out/$f" >&2; exit 2; }
+  if [[ -n "$baseline" && ! -s "$baseline/$f" ]]; then
+    echo "gate.sh: BASELINE=$baseline has no $f" >&2; exit 2
+  fi
 done
 
 # Allowlist: "ID YYYY-MM-DD reason...". Expired or malformed lines don't apply.
@@ -33,23 +47,34 @@ if [[ -f "$allowlist" ]]; then
   done < "$allowlist"
 fi
 
-# One line per fixable HIGH/CRITICAL finding: tool|id|aliases|severity|package|installed|fixed
-fixable=$(
+# One line per fixable HIGH/CRITICAL finding in a scan directory:
+#   tool|id|aliases|severity|package|installed|fixed
+fixable() {
   jq -r '.Results[]?.Vulnerabilities[]?
     | select(.Severity == "HIGH" or .Severity == "CRITICAL")
     | select((.FixedVersion // "") != "")
     | ["trivy", .VulnerabilityID, "", .Severity, .PkgName, .InstalledVersion, .FixedVersion] | join("|")' \
-    "$out/trivy.json"
+    "$1/trivy.json"
   jq -r '.matches[]
     | select(.vulnerability.severity == "High" or .vulnerability.severity == "Critical")
     | select(.vulnerability.fix.state == "fixed")
     | ["grype", .vulnerability.id, ([.relatedVulnerabilities[]?.id] | join(",")),
        (.vulnerability.severity | ascii_upcase), .artifact.name, .artifact.version,
        (.vulnerability.fix.versions | join(","))] | join("|")' \
-    "$out/grype.json"
-)
+    "$1/grype.json"
+}
 
-blocking=()
+# IDs (and aliases) the published image already carries.
+declare -A carried=()
+if [[ -n "$baseline" ]]; then
+  while IFS='|' read -r _ id aliases _; do
+    [[ -z "${id:-}" ]] && continue
+    for x in "$id" ${aliases//,/ }; do carried[$x]=1; done
+  done <<<"$(fixable "$baseline")"
+fi
+
+blocking=()   # new findings: these fail the gate
+inherited=()  # also blocking under the strict policy, but already published
 waived=()
 while IFS='|' read -r tool id aliases sev pkg ver fix; do
   [[ -z "${tool:-}" ]] && continue
@@ -58,10 +83,21 @@ while IFS='|' read -r tool id aliases sev pkg ver fix; do
     [[ -n "${allowed[$candidate]:-}" ]] && { hit=$candidate; break; }
   done
   row="| $tool | $id | $sev | $pkg | $ver | $fix |"
-  if [[ -n "$hit" ]]; then waived+=("$row allowlisted as $hit until ${allowed[$hit]%% *} |"); else blocking+=("$row"); fi
-done <<<"$fixable"
+  if [[ -n "$hit" ]]; then waived+=("$row allowlisted as $hit until ${allowed[$hit]%% *} |"); continue; fi
+  old=""
+  for candidate in "$id" ${aliases//,/ }; do
+    [[ -n "${carried[$candidate]:-}" ]] && { old=1; break; }
+  done
+  if [[ -n "$old" ]]; then inherited+=("$row"); else blocking+=("$row"); fi
+done <<<"$(fixable "$out")"
 
-count() { # tool severity-list -> unique IDs per severity
+if (( ${#blocking[@]} )); then result=fail
+elif (( ${#inherited[@]} )); then result=pass-no-regression
+else result=pass
+fi
+echo "$result" > "$out/gate.txt"
+
+count() { # tool -> unique IDs per severity
   case $1 in
     trivy) jq -r '[.Results[]?.Vulnerabilities[]?] | unique_by(.VulnerabilityID) | group_by(.Severity)
              | map("\(.[0].Severity)=\(length)") | join(" ")' "$out/trivy.json" ;;
@@ -70,8 +106,19 @@ count() { # tool severity-list -> unique IDs per severity
   esac
 }
 
+table() { # title rows...
+  local title=$1; shift
+  echo; echo "**$title**"; echo
+  echo "| Tool | ID | Severity | Package | Installed | Fixed in |"; echo "|---|---|---|---|---|---|"
+  printf '%s\n' "$@" | sort -u
+}
+
 {
-  echo "### Vulnerability gate: $([[ ${#blocking[@]} -eq 0 ]] && echo PASS || echo FAIL)"
+  case $result in
+    pass) echo "### Vulnerability gate: PASS" ;;
+    pass-no-regression) echo "### Vulnerability gate: PASS (no regression; fixable findings remain)" ;;
+    fail) echo "### Vulnerability gate: FAIL" ;;
+  esac
   echo
   echo "| Scanner | Unique findings by severity |"
   echo "|---|---|"
@@ -79,20 +126,22 @@ count() { # tool severity-list -> unique IDs per severity
   echo "| Grype | $(count grype | sed 's/^$/none/') |"
   echo
   echo "Policy: fail on HIGH or CRITICAL with a fix available; unfixed findings are reported only."
-  if [[ ${#blocking[@]} -gt 0 ]]; then
-    echo; echo "**Blocking findings**"; echo
-    echo "| Tool | ID | Severity | Package | Installed | Fixed in |"; echo "|---|---|---|---|---|---|"
-    printf '%s\n' "${blocking[@]}" | sort -u
+  if [[ -n "$baseline" ]]; then
+    echo "No-regression mode: only findings the published image does not already have fail the gate."
   fi
-  if [[ ${#waived[@]} -gt 0 ]]; then
+  if (( ${#blocking[@]} )); then table "Blocking findings" "${blocking[@]}"; fi
+  if (( ${#inherited[@]} )); then
+    table "Fixable, but already in the published image (not blocking; fix them next)" "${inherited[@]}"
+  fi
+  if (( ${#waived[@]} )); then
     echo; echo "**Allowlisted**"; echo
     echo "| Tool | ID | Severity | Package | Installed | Fixed in | Waiver |"; echo "|---|---|---|---|---|---|---|"
     printf '%s\n' "${waived[@]}" | sort -u
   fi
-  if [[ ${#expired[@]} -gt 0 ]]; then
+  if (( ${#expired[@]} )); then
     echo; echo "Expired allowlist entries (no longer applied): ${expired[*]}"
   fi
 } > "$out/summary.md"
 
 cat "$out/summary.md"
-[[ ${#blocking[@]} -eq 0 ]]
+[[ "$result" != fail ]]
