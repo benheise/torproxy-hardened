@@ -9,7 +9,9 @@
 #   - OpenVEX attestation from that workflow, if present (images published
 #     before 2026-12-07 have none; a missing or unverifiable VEX is a warning,
 #     never trusted)
-#   - GitHub build provenance on the index (needs gh; skipped with a warning)
+#   - GitHub build provenance (SLSA v1) on the index: signed by that
+#     workflow, for this repository and ref, on a GitHub-hosted runner.
+#     Checked with cosign, so it needs neither gh nor a GitHub login.
 # With OUTDIR, the verified SBOM, vulnerability report and VEX for each
 # platform are written there. Apply the VEX when scanning:
 #   grype IMAGE@DIGEST --vex OUTDIR/vex-<arch>.openvex.json
@@ -68,20 +70,28 @@ check() { # description command... ; sets ok=1 on success, never aborts
   fi
 }
 predicate() { # type digest -> verified predicate JSON on stdout
+  # An image can carry several attestations of one type: a rebuild that
+  # reproduces the same digest is scanned and attested again. Take the newest
+  # vulnerability report (by its scan time), and the last of any other type.
   cosign verify-attestation "${trust[@]}" --type "$1" "$repo_path@$2" 2>/dev/null \
-    | jq -s -c 'map(.payload | @base64d | fromjson) | last | .predicate'
+    | jq -s -c --arg type "$1" 'map(.payload | @base64d | fromjson | .predicate)
+        | if $type == "vuln" then max_by(.metadata.scanFinishedOn // "") else last end'
 }
 
 echo "index"
 check "cosign signature" cosign verify "${trust[@]}" "$repo_path@$index"
+provenance_ok() { # the newest verified SLSA provenance names this repo, ref and a hosted runner
+  cosign verify-attestation "${trust[@]}" --type slsaprovenance1 "$repo_path@$index" 2>/dev/null \
+    | jq -s -e --arg repo "https://github.com/$gh_repo" --arg ref "$workflow_ref" '
+        map(.payload | @base64d | fromjson | .predicate) | length > 0 and all(.[];
+          .buildDefinition.externalParameters.workflow.repository == $repo
+          and .buildDefinition.externalParameters.workflow.ref == $ref
+          and .buildDefinition.internalParameters.github.runner_environment == "github-hosted")'
+}
 if [[ -n "${COSIGN_KEY:-}" ]]; then
   echo "  skip  build provenance (key mode)"
-elif command -v gh >/dev/null; then
-  check "GitHub build provenance" gh attestation verify "oci://$repo_path@$index" \
-    --repo "$gh_repo" --signer-workflow "${gh_repo}/.github/workflows/build.yml" --source-ref "$workflow_ref" \
-    --deny-self-hosted-runners
 else
-  echo "  warn  build provenance not checked (install gh)"
+  check "GitHub build provenance (repository, ref, hosted runner)" provenance_ok
 fi
 
 [[ -n "$outdir" ]] && mkdir -p "$outdir"

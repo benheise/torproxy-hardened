@@ -7,9 +7,12 @@
 # Fails (exit 1) on any HIGH or CRITICAL finding from Trivy or Grype that has
 # a fix available, unless the ID is in the allowlist (default
 # ci/allowlist.txt next to this script) with an expiry date in the future.
-# Unfixed findings are reported but do not fail the gate. Writes
-# OUTDIR/summary.md for the CI job summary, and OUTDIR/gate.txt with the
-# result (pass, pass-no-regression or fail).
+# Unfixed findings are reported but do not fail the gate. Findings that have
+# a fix but no severity yet (new advisories, most Go vulnerability IDs) are
+# listed too: they don't fail the gate, but a rebuild usually clears them, so
+# they must be visible. Writes OUTDIR/summary.md for the CI job summary,
+# OUTDIR/gate.txt with the result (pass, pass-no-regression or fail) and
+# OUTDIR/unrated.txt with the number of fixable, unrated findings.
 #
 # No-regression mode: BASELINE is a ci/scan.sh output directory for the image
 # that is currently published (same platform). When it is set, the gate still
@@ -49,14 +52,24 @@ fi
 
 # One line per fixable HIGH/CRITICAL finding in a scan directory:
 #   tool|id|aliases|severity|package|installed|fixed
-fixable() {
-  jq -r '.Results[]?.Vulnerabilities[]?
-    | select(.Severity == "HIGH" or .Severity == "CRITICAL")
+#
+# Trivy reports one ID per finding, so a waiver or baseline entry written with
+# Grype's ID for the same vulnerability (a GHSA for Trivy's CVE) would not
+# match it. Grype's alias groups from the same scan fill that in.
+fixable() { rows "$1" '"HIGH","CRITICAL"' '"High","Critical"'; }
+unrated() { rows "$1" '"UNKNOWN",""' '"Unknown",""'; }
+rows() { # SCANDIR TRIVY-SEVERITIES GRYPE-SEVERITIES
+  jq -r --slurpfile grype "$1/grype.json" '
+    ($grype[0].matches | map([.vulnerability.id] + [.relatedVulnerabilities[]?.id])) as $groups
+    | .Results[]?.Vulnerabilities[]?
+    | select((.Severity // "") as $s | ['"$2"'] | index($s))
     | select((.FixedVersion // "") != "")
-    | ["trivy", .VulnerabilityID, "", .Severity, .PkgName, .InstalledVersion, .FixedVersion] | join("|")' \
+    | .VulnerabilityID as $id
+    | ([$groups[] | select(index($id)) | .[]] | unique - [$id] | join(",")) as $aliases
+    | ["trivy", $id, $aliases, (.Severity // "UNKNOWN"), .PkgName, .InstalledVersion, .FixedVersion] | join("|")' \
     "$1/trivy.json"
   jq -r '.matches[]
-    | select(.vulnerability.severity == "High" or .vulnerability.severity == "Critical")
+    | select((.vulnerability.severity // "") as $s | ['"$3"'] | index($s))
     | select(.vulnerability.fix.state == "fixed")
     | ["grype", .vulnerability.id, ([.relatedVulnerabilities[]?.id] | join(",")),
        (.vulnerability.severity | ascii_upcase), .artifact.name, .artifact.version,
@@ -90,6 +103,9 @@ while IFS='|' read -r tool id aliases sev pkg ver fix; do
   done
   if [[ -n "$old" ]]; then inherited+=("$row"); else blocking+=("$row"); fi
 done <<<"$(fixable "$out")"
+
+mapfile -t unrated_rows < <(unrated "$out" | awk -F'|' '{ printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7 }' | sort -u)
+echo "${#unrated_rows[@]}" > "$out/unrated.txt"
 
 if (( ${#blocking[@]} )); then result=fail
 elif (( ${#inherited[@]} )); then result=pass-no-regression
@@ -132,6 +148,9 @@ table() { # title rows...
   if (( ${#blocking[@]} )); then table "Blocking findings" "${blocking[@]}"; fi
   if (( ${#inherited[@]} )); then
     table "Fixable, but already in the published image (not blocking; fix them next)" "${inherited[@]}"
+  fi
+  if (( ${#unrated_rows[@]} )); then
+    table "Fixable, not yet rated (not blocking; a rebuild or dependency bump clears them)" "${unrated_rows[@]}"
   fi
   if (( ${#waived[@]} )); then
     echo; echo "**Allowlisted**"; echo

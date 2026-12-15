@@ -1,14 +1,14 @@
 version: 2
 updates:
   # Keeps the SHA-pinned actions current (Dependabot updates the pin and the
-  # version comment together). Arti, lyrebird and tool pins are reported by
-  # scripts/bump-versions.sh in each scheduled run's summary.
+  # version comment together). One pull request per action: a grouped update
+  # is blocked as a whole when a single action needs a workflow change first
+  # (for example a new endpoint in a job's egress allow-list).
+  # Arti, lyrebird and its dependency pins are bumped by .github/workflows/bump.yml,
+  # which also reports tool pins that are behind.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
-    groups:
-      actions:
-        patterns: ["*"]
