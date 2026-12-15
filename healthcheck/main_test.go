@@ -57,3 +57,11 @@ func TestCheckThroughHTTPProxy(t *testing.T) {
 		t.Fatalf("want healthy, got %q", msg)
 	}
 }
+
+func TestEvaluateOmitsExitAddress(t *testing.T) {
+	for _, body := range []string{`{"IsTor":true,"IP":"192.0.2.1"}`, `{"IsTor":false,"IP":"192.0.2.1"}`} {
+		if _, msg := evaluate(defaultURL, 200, []byte(body)); strings.Contains(msg, "192.0.2.1") {
+			t.Errorf("message contains the exit address: %q", msg)
+		}
+	}
+}
