@@ -18,7 +18,9 @@
 # the scanned image's: the SBOM and vulnerability report attested later then
 # describe exactly this manifest's filesystem.
 #
-# Env: SKOPEO_DEST_ARGS (e.g. --dest-tls-verify=false for a test registry).
+# The script takes no registry options, so the pull-request rehearsal runs
+# exactly the commands that main runs; a plain-HTTP test registry is declared
+# in containers-registries.conf instead (see the "Push rehearsal" job).
 # Needs: skopeo, jq, tar. Log in first (skopeo login) for a real registry.
 set -euo pipefail
 
@@ -48,12 +50,10 @@ if [[ "$pushed_layers" != "$scanned_layers" ]]; then
 fi
 echo "push.sh: layers match the scanned image ($(jq length <<<"$pushed_layers") layers)" >&2
 
-read -ra dest_args <<<"${SKOPEO_DEST_ARGS:-}"
-skopeo copy --preserve-digests "${dest_args[@]}" "oci-archive:$archive" "docker://$repo@$digest" >&2
+skopeo copy --preserve-digests "oci-archive:$archive" "docker://$repo@$digest" >&2
 
 # Read it back: the registry must serve exactly this manifest under the digest.
-read -ra src_args <<<"${SKOPEO_DEST_ARGS//--dest-/--}"
-got=$(skopeo inspect --raw "${src_args[@]}" "docker://$repo@$digest" | sha256sum | cut -d' ' -f1)
+got=$(skopeo inspect --raw "docker://$repo@$digest" | sha256sum | cut -d' ' -f1)
 [[ "sha256:$got" == "$digest" ]] || die "$repo@$digest reads back as sha256:$got"
 
 echo "push.sh: pushed $repo@$digest" >&2
