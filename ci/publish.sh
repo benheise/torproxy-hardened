@@ -14,7 +14,7 @@
 #                                    bridges: bridges-arti-<version>, bridges-<YYYY-MM-DD>
 #   ci/publish.sh release DIGEST   verify again, then move the floating tag that
 #                                  consumers follow (default: latest, bridges:
-#                                  bridges). It refuses to move the tag to an
+#                                  bridges). It will not move the tag to an
 #                                  image scanned earlier than the one the tag
 #                                  points at (ALLOW_ROLLBACK=1 overrides). CI
 #                                  runs this in the protected `release`
@@ -126,7 +126,11 @@ case $cmd in
     current=$(digest_of "$IMAGE:$floating" 2>/dev/null || true)
     if [[ "$current" =~ ^sha256: && "$current" != "$digest" && "${ALLOW_ROLLBACK:-0}" != 1 ]]; then
       if cur_time=$(scan_time "$current" current 2>/dev/null) && (( new_time <= cur_time )); then
-        die "refusing to move $IMAGE:$floating back: $digest was scanned $(date -u -d "@$new_time" +%FT%TZ), the current $current $(date -u -d "@$cur_time" +%FT%TZ) (ALLOW_ROLLBACK=1 overrides)"
+        # Not an error: a newer run released first (two merges close
+        # together), or this is an old run being re-run. Exit 3 so the
+        # caller can report "superseded" without raising a failure alert.
+        echo "::notice::not moving $IMAGE:$floating back: $digest was scanned $(date -u -d "@$new_time" +%FT%TZ), the current $current $(date -u -d "@$cur_time" +%FT%TZ) (ALLOW_ROLLBACK=1 overrides)"
+        exit 3
       fi
     fi
     docker buildx imagetools create --tag "$IMAGE:$floating" "$IMAGE@$digest"

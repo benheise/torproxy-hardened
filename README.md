@@ -157,7 +157,7 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 | Push (main only) / Push rehearsal (pull requests) | the same script pushes the default amd64 image to a throwaway registry inside the job | checks the archive has the scanned image's layers, then pushes it **by digest only** (skopeo) |
 | Smoke (same matrix as Build) | live Tor bootstrap with the image as built | live Tor bootstrap with the pushed digest |
 | Publish (per variant) | — | index, sign, attest, verify, then move the versioned tags |
-| Release (`release` environment) | — | after approval: verify again, refuse to go backwards, then move `latest` / `bridges` |
+| Release (`release` environment) | — | after approval: verify again, skip if the tag already points at a newer image, then move `latest` / `bridges` |
 
 The two variants ship independently: push, smoke, publish and release each check their own variant's jobs (`ci/require-jobs.sh`). A failure in the bridges variant, whose dependency tree is much larger, doesn't hold back `latest`. Only the push, publish and release jobs can write packages, and none of them runs on pull requests.
 
@@ -175,7 +175,7 @@ A variant is published only if all of its own builds, pushes and smoke tests pas
 2. Signs the index and each platform image with keyless cosign (the GitHub OIDC identity of this workflow on `main`).
 3. Attests each platform's SPDX SBOM (Syft), vulnerability report (Trivy, cosign-vuln format) and OpenVEX statements (`ci/vex.sh`), and adds GitHub build provenance for the index.
 4. Runs `scripts/verify-image.sh` against the digest. Only if every signature and attestation verifies does it move `arti-<version>` and `<YYYY-MM-DD>`, and it then checks that each tag resolves to the signed digest.
-5. The `release` job, in the `release` environment, waits for approval (once a required reviewer is configured), verifies the digest again, and only then moves `latest` and `bridges`. It refuses to move a tag to an image scanned earlier than the one the tag points at, so re-running or late-approving an old run can't roll a tag back.
+5. The `release` job, in the `release` environment, waits for approval (once a required reviewer is configured), verifies the digest again, and only then moves `latest` and `bridges`. It never moves a tag to an image scanned earlier than the one the tag points at, so re-running or late-approving an old run can't roll a tag back; such a run reports "superseded" and leaves the tag alone. Releases run one at a time.
 
 Where the results go:
 

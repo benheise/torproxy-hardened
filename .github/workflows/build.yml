@@ -779,6 +779,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
+    # One release at a time. A newer run waiting here replaces an older one
+    # that is still waiting, which is the order we want.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: read # checkout
       packages: write # move the floating tags
@@ -823,11 +828,18 @@ jobs:
               echo "## Not released: \`$IMAGE:$2\` (the $1 variant was not published in this run)" >> "$GITHUB_STEP_SUMMARY"
               return 0
             fi
-            VARIANT=$1 ci/publish.sh release "$3"
-            echo "## Released: \`$IMAGE:$2\` -> \`$3\`" >> "$GITHUB_STEP_SUMMARY"
+            rc=0; VARIANT=$1 ci/publish.sh release "$3" || rc=$?
+            case $rc in
+              0) echo "## Released: \`$IMAGE:$2\` -> \`$3\`" >> "$GITHUB_STEP_SUMMARY" ;;
+              3) echo "## Not released: \`$IMAGE:$2\` already points at a newer image (this run was superseded)" >> "$GITHUB_STEP_SUMMARY" ;;
+              *) echo "## FAILED to release \`$IMAGE:$2\` -> \`$3\`" >> "$GITHUB_STEP_SUMMARY"; failed=1 ;;
+            esac
           }
+          # One variant's failure doesn't stop the other's release.
+          failed=0
           release default latest "$DEFAULT_DIGEST"
           release bridges bridges "$BRIDGES_DIGEST"
+          exit "$failed"
 
   # A release that failed, was rejected or timed out waiting for approval
   # leaves a floating tag behind: say so.
