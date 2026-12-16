@@ -8,7 +8,7 @@ The image has no shell and no package manager, and runs as UID 65532. It works w
 
 | | avpnusr/torprivoxy:latest-debian | torproxy:arti |
 |---|---|---|
-| Tor implementation | C tor 0.4.9.11 (Debian) | Arti 2.8.0 (Rust, memory-safe) |
+| Tor implementation | C tor 0.4.9.11 (Debian) | Arti (Rust, memory-safe); the pinned version is `ARTI_VERSION` in the Dockerfile |
 | HTTP proxy | Privoxy 4.0.0 on 8118 | none (SOCKS5 only) |
 | Bridges / PTs | obfs4proxy 0.0.14 (unmaintained) | `bridges` variant only: lyrebird (obfs4, webtunnel, meek_lite, snowflake) |
 | Base | Debian 13, 131 deb packages | Chainguard glibc-dynamic, 8 apk packages (adds Wolfi `sqlite-libs`) |
@@ -32,27 +32,29 @@ CI publishes signed images to `ghcr.io/<owner>/<repo>` (see [CI](#ci)) in two va
 | default | `latest`, `arti-<version>`, `<YYYY-MM-DD>`, `sha-<commit>` | Arti only: SOCKS5 proxy, onion-service client, vanguards |
 | bridges | `bridges`, `bridges-arti-<version>`, `bridges-<YYYY-MM-DD>`, `sha-<commit>-bridges` | adds Arti's bridge and pluggable-transport support, and lyrebird |
 
-The floating tags `latest` and `bridges` move only after a person approves the run's `release` job (see [Setting up the repository](#setting-up-the-repository)). The versioned tags are published as soon as the image is signed and verified.
+The floating tags `latest` and `bridges` are moved by the run's `release` job, which waits for a person's approval once the `release` environment has a required reviewer (see [Setting up the repository](#setting-up-the-repository); **until that is configured they move automatically**). The versioned tags are published as soon as the image is signed and verified. `sha-<commit>` is a build-candidate tag, pushed before signing: don't deploy from it without verifying.
 
 Use the default variant unless Tor is blocked where the proxy runs. The bridges variant adds about 66 Go modules (lyrebird's dependency tree includes the AWS SDK and the pion WebRTC/DTLS stack), and before the split every High or Critical finding the gate hit came from that tree.
 
 Verify, then run:
 
 ```sh
-scripts/verify-image.sh ghcr.io/<owner>/<repo>:latest
+scripts/verify-image.sh ghcr.io/<owner>/<repo>:latest      # prints "image: …@sha256:…" and checks it
 docker run -d --name torproxy --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 \
   --memory 512m --memory-swap 512m --cpus 2 --oom-score-adj 500 \
-  -v arti-data:/var/lib/arti -p 127.0.0.1:9050:9050 ghcr.io/<owner>/<repo>:latest
+  -v arti-data:/var/lib/arti -p 127.0.0.1:9050:9050 ghcr.io/<owner>/<repo>@sha256:<the digest it verified>
 ```
 
-To build and run locally instead: `docker compose up -d` (uses `compose.yaml`). For a Portainer stack, paste `deploy/portainer-stack.yml` into the web editor and replace the digest.
+Run the digest that was verified, not the tag: a tag can move between the check and the pull. Verification proves the image was built by this repository's workflow on `main`; it does not prove the image is the newest one (every image ever published still verifies), which is why the host-side updater below also refuses anything older than what it runs.
 
-Point clients at `socks5h://127.0.0.1:9050`. Use the `socks5h` form (hostname sent to the proxy) so DNS resolution happens inside Tor. This image has no DNS port. A client that resolves names itself and hands the proxy an IP address leaks those lookups outside Tor, to your resolver and its upstream. Give each engagement or tool its own SOCKS username (`socks5h://eng-acme:x@HOST:9050`): Arti keeps streams with different credentials on different circuits, but all tools on one machine otherwise share them. [`docs/clients.md`](docs/clients.md) has per-client settings, and `scripts/dns-leak-canary.sh` checks any client for DNS leaks against Pi-hole.
+To build and run locally instead: `docker compose up -d` (uses `compose.yaml`). For a deployment managed as a compose stack (plain Docker Compose, Arcane, Portainer), start from [`deploy/stack.yml`](deploy/stack.yml).
 
-To keep a Portainer stack on the newest verified image, install the daily verify-and-update timer in [`deploy/pi-updater/`](deploy/pi-updater/). It verifies signatures and attestations before redeploying, and rolls back if the new container doesn't become healthy.
+Point clients at `socks5h://127.0.0.1:9050`. Use the `socks5h` form (hostname sent to the proxy) so DNS resolution happens inside Tor. This image has no DNS port. A client that resolves names itself and hands the proxy an IP address leaks those lookups outside Tor, to your resolver and its upstream. Give each engagement or tool its own SOCKS username (`socks5h://eng-acme:x@HOST:9050`): Arti keeps streams with different credentials on different circuits, but all tools on one machine otherwise share them. [`docs/clients.md`](docs/clients.md) has per-client settings, and `scripts/dns-leak-canary.sh` checks a client for DNS leaks that go through Pi-hole (it can't see DNS-over-HTTPS or a hard-coded resolver).
 
-Publish 9050 on explicit IPv4 addresses only (`127.0.0.1:9050:9050`, plus the host's LAN address if needed), never as a bare port: that also listens on every IPv6 address. Arti logs a warning that it listens on a non-local address. That is expected inside a container, but anything that can reach the published port can use your Tor client. Arti has no client allow-list, and Docker's published ports bypass ufw, so before you open the port to LAN clients, install the `DOCKER-USER` allow-list in [`deploy/lan-firewall/`](deploy/lan-firewall/).
+To keep a deployment on the newest verified image, install the daily verify-and-update timer in [`deploy/pi-updater/`](deploy/pi-updater/). It works on a compose file on disk (plain Docker Compose, Arcane) or through the Portainer API. It verifies signatures, attestations and provenance before redeploying, refuses an image older than the one it runs (a moved-back tag) or of the wrong variant, and rolls back if the new container doesn't become healthy.
+
+Publish 9050 on explicit IPv4 addresses only (`127.0.0.1:9050:9050`, plus the host's LAN address if needed), never as a bare port: that also listens on every IPv6 address. Arti logs a warning that it listens on a non-local address. That is expected inside a container, but anything that can reach the published port can use your Tor client. Arti has no client allow-list, and Docker's published ports bypass ufw, so before you open the port to LAN clients, install the allow-list in [`deploy/lan-firewall/`](deploy/lan-firewall/), or better, leave the port on loopback and reach it over an SSH tunnel ([`docs/clients.md`](docs/clients.md)): the SOCKS leg across the LAN is neither encrypted nor authenticated.
 
 The memory and CPU limits keep a busy or flooded proxy from starving other services on the host. `arti.toml` caps Arti's tracked memory at 256 MiB (the default, "auto", sized itself to about 5.9 GiB on an 8 GB Raspberry Pi), and the container limit leaves room for memory Arti doesn't track. `--oom-score-adj 500` makes the kernel kill this container before anything else if the host still runs out.
 
@@ -84,7 +86,7 @@ The file must be owned by root (or by UID 65532) and not writable by group or ot
 
 ### Healthcheck
 
-`/usr/bin/healthcheck` fetches `https://check.torproject.org/api/ip` through the local SOCKS5 port and requires `IsTor: true`. Override it with `HEALTHCHECK_URL` (any 2xx/3xx counts as healthy; `.onion` HTTPS skips certificate checks because the onion address authenticates the service) and `HEALTHCHECK_PROXY`.
+`/usr/bin/healthcheck` fetches `https://check.torproject.org/api/ip` through the local SOCKS5 port and requires `IsTor: true`. Override it with `HEALTHCHECK_URL` (any 2xx/3xx counts as healthy; `.onion` HTTPS skips certificate checks because the onion address authenticates the service) and `HEALTHCHECK_PROXY`. Docker runs it every 15 seconds while the container starts and every 15 minutes afterwards; three misses in a row mark the container unhealthy. Its output never includes the exit address. The check depends on check.torproject.org being reachable through Tor: an outage there can mark a working proxy unhealthy.
 
 ### Stopping
 
@@ -122,19 +124,22 @@ The first build compiles Arti (about 9 minutes on 2 cores). Cargo's registry and
 
 - **Base images**: `ci/resolve-bases.sh` resolves each Chainguard `:latest` tag (taken from the Dockerfile's `ARG` defaults) to its index digest and verifies Chainguard's keyless signature on it (identity `https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main`). CI runs it once per run and builds every platform and variant from those digests, so a swapped or poisoned upstream tag can't flow into an image this repository signs. The runtime base digest is recorded in the image's `org.opencontainers.image.base.name` label.
 - **Arti**: built from crates.io with `--locked`, so the release's `Cargo.lock` pins the whole dependency tree and cargo verifies crate checksums. It uses `rustls-ring` instead of OpenSSL. Not compiled in: HTTP CONNECT, the DNS proxy, `compression` and `static-sqlite`. `compression` adds xz and zstd, vendored C decompressors fed by directory caches (which are Tor relays); without it Arti uses deflate, which is pure Rust, at the cost of larger directory downloads. `static-sqlite` compiles a vendored SQLite into the binary, where scanners can't see it (it was 3.53.2, five patch releases behind); instead Arti links Wolfi's `sqlite-libs`, which is in the apk database and patched by Chainguard. `cargo auditable` embeds all crates (406 in the default variant) in the binary, so syft, trivy and grype can inventory and scan them.
-- **SBOM policy**: `ci/check-sbom.sh` fails the build if any crate vendors xz or zstd, if SQLite isn't the `sqlite-libs` package, if the default variant contains lyrebird or its dependencies, or if the bridges variant lacks lyrebird.
-- **lyrebird** (bridges variant only): fetched through the Go module proxy and verified against sum.golang.org. Version 0.10.0 pins dependencies that govulncheck reports as reachable (`golang.org/x/net`, `x/crypto`, `klauspost/compress`, `andybalholm/brotli`). The build bumps them with `LYREBIRD_DEP_BUMPS`, runs lyrebird's `go vet` and test suite, and then runs govulncheck.
-- **Gate**: govulncheck runs on both Go binaries and fails the build on any reachable vulnerability. Override deliberately with `--build-arg GOVULNCHECK=0`.
+- **SBOM policy**: `ci/check-sbom.sh` fails the build if any crate vendors xz or zstd, if SQLite isn't the `sqlite-libs` package, if the default variant contains lyrebird or its dependencies, or if the bridges variant lacks lyrebird. It is a check for those specific libraries, not for all native code: `ring`, Arti's crypto backend, ships its own C and assembly.
+- **lyrebird** (bridges variant only): fetched through the Go module proxy and verified against sum.golang.org. Lyrebird's own `go.mod` pins some dependencies at versions with known vulnerabilities, so the build raises them with `LYREBIRD_DEP_BUMPS` (the Dockerfile comment says which and why), runs lyrebird's `go vet` and test suite against the result, and then runs govulncheck.
+- **govulncheck**: runs on both Go binaries inside the build and fails it on any reachable vulnerability. This gate has no waiver list and no no-regression mode; the fix is a dependency bump, which the weekly bump workflow proposes (below). Override deliberately with `--build-arg GOVULNCHECK=0`.
 - **Runtime libraries**: the build adds any shared libraries Arti needs to the base's apk database with `apk add --root`, so SBOM tools see them. Today that is `sqlite-libs`; glibc and libgcc come with the base.
 
 ### Keeping it current
 
 ```sh
-scripts/bump-versions.sh           # current vs latest: Arti, lyrebird and every tool pin
-scripts/bump-versions.sh --apply   # rewrite the Arti and lyrebird ARG pins, then rebuild and re-scan
+scripts/bump-versions.sh                        # current vs latest: Arti, lyrebird, dependency bumps, tool pins
+scripts/bump-versions.sh --apply                # rewrite the Arti, lyrebird and LYREBIRD_DEP_BUMPS pins
+DISCOVER=1 scripts/bump-versions.sh --apply     # also add bumps for modules govulncheck flags (needs docker)
 ```
 
-`.github/workflows/bump.yml` runs this every Tuesday. When there is a newer Arti or lyrebird, it commits the new pins to a `bump/…` branch, opens a pull request, and starts the build workflow on that branch. Arti's security fixes are tracked as TROVE entries, which rarely get a CVE or GHSA ID, so the vulnerability gate can't tell that Arti is outdated; following releases is the only signal. Before merging a bump, read the [Arti changelog](https://gitlab.torproject.org/tpo/core/arti/-/blob/main/CHANGELOG.md) for TROVE entries and breaking changes. Opening the pull request needs **Settings > Actions > General > Workflow permissions > Allow GitHub Actions to create and approve pull requests**; without it, the job opens an issue with a link to create the pull request instead.
+`.github/workflows/bump.yml` runs this every Tuesday with `DISCOVER=1`. When there is a newer Arti or lyrebird, or a lyrebird dependency that govulncheck reports a reachable, fixed vulnerability in, it commits the new pins to a `bump/…` branch, opens a pull request, and starts the build workflow on that branch. It also keeps an issue open while any tool pin (scanners, linters, BuildKit) is behind, and opens one if the check itself fails. Arti's security fixes are tracked as TROVE entries, which rarely get a CVE or GHSA ID, so the vulnerability gate can't tell that Arti is outdated; following releases is the only signal. Before merging a bump, read the [Arti changelog](https://gitlab.torproject.org/tpo/core/arti/-/blob/main/CHANGELOG.md) for TROVE entries and breaking changes. Opening the pull request needs **Settings > Actions > General > Workflow permissions > Allow GitHub Actions to create and approve pull requests**; without it, the job opens an issue with a link to create the pull request instead.
+
+Everything the script fetches (version numbers, a tag name, a commit) must match a strict pattern before it is written to the Dockerfile or used in a branch name.
 
 When you bump lyrebird, check whether its `go.mod` already includes the `LYREBIRD_DEP_BUMPS` versions, and remove entries that are no longer needed. The govulncheck gate fails the build if a needed bump is missing.
 
@@ -146,35 +151,38 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 
 | Job | Pull request | `main` (push, schedule, manual) |
 |---|---|---|
-| Lint | hadolint, shellcheck, healthcheck `go vet`/tests, actionlint, zizmor (pedantic) | same |
-| Resolve and verify base images | resolve the four Chainguard bases to digests, verify Chainguard's signatures | same |
-| Build (amd64 and arm64 × default and bridges, native runners) | build, scan, SBOM policy, gate; the image goes to the smoke job as an artifact, nothing is pushed | fresh build pushed **by digest only**, then pulled back, scanned and gated as pushed |
-| Smoke (same matrix) | live Tor bootstrap with the image as built | live Tor bootstrap with the pushed digest |
+| Resolve and verify base images | resolve the four Chainguard bases to digests; verify Chainguard's signature, that it names the right repository, and that the image is recent | same |
+| Lint | hadolint, shellcheck, healthcheck `go vet`/tests, actionlint, zizmor (pedantic), with the verified Go image | same |
+| Build (amd64 and arm64 × default and bridges, native runners) | build, scan, SBOM policy, gate; the image leaves the job as an artifact. **No registry credentials on any event.** | same, from a fresh no-cache build |
+| Push (main only) / Push rehearsal (pull requests) | the same script pushes the default amd64 image to a throwaway registry inside the job | checks the archive has the scanned image's layers, then pushes it **by digest only** (skopeo) |
+| Smoke (same matrix as Build) | live Tor bootstrap with the image as built | live Tor bootstrap with the pushed digest |
 | Publish (per variant) | — | index, sign, attest, verify, then move the versioned tags |
-| Release (per variant, `release` environment) | — | after approval: verify again, then move `latest` / `bridges` |
+| Release (`release` environment) | — | after approval: verify again, refuse to go backwards, then move `latest` / `bridges` |
+
+The two variants ship independently: push, smoke, publish and release each check their own variant's jobs (`ci/require-jobs.sh`). A failure in the bridges variant, whose dependency tree is much larger, doesn't hold back `latest`. Only the push, publish and release jobs can write packages, and none of them runs on pull requests.
 
 The smoke test (`ci/smoke-test.sh`) runs the image read-only with no capabilities and the same memory, CPU and OOM settings as the stack, checks the memory quota, the user, stop signal, missing shell, version label, SOCKS5 handshake, clean stop, restart and the lyrebird launch for bridges. In CI (`REQUIRE_TOR=1`) it also waits for a real Tor bootstrap and requires `IsTor: true` both from the in-container healthcheck and from a host client over `socks5h`. The host client gets three tries, each with a new SOCKS username so Arti builds a fresh circuit: one bad exit is not an image defect, but a broken image fails every try.
 
-The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from Trivy or Grype that has a fix. Unfixed findings are reported but don't fail. To accept a finding, add it to `ci/allowlist.txt` with an expiry date and a reason; expired entries stop applying.
+The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from Trivy or Grype that has a fix. Unfixed findings are reported but don't fail. To accept a finding, add it to `ci/allowlist.txt` with an expiry date and a reason; expired entries stop applying. A waiver written with either scanner's ID covers the other scanner's row for the same vulnerability. Findings that have a fix but no severity yet (new advisories, most Go vulnerability IDs) are listed in the summary and raise a warning; they don't fail the gate, and a rebuild or a dependency bump clears them.
 
-If the strict gate blocks, the job scans the image currently published as `latest` (same platform) and re-runs the gate in no-regression mode (`BASELINE=dir ci/gate.sh`): only findings the published image doesn't already have fail the build. A candidate that is no worse than what users run today ships, with a warning and the remaining findings listed in the summary. Without this, one finding in an optional component kept the older, more vulnerable image live and froze every base-image and Arti update behind it.
+If the strict gate blocks, the job scans the image currently published under the variant's floating tag (same platform) and re-runs the gate in no-regression mode (`BASELINE=dir ci/gate.sh`): only findings the published image doesn't already have fail the build. A candidate that is no worse than what users run today ships, and an issue ("Fixable HIGH/CRITICAL findings are being shipped") stays open until a run passes the strict gate. Two limits: the build-time govulncheck gate has no such mode, and the baseline is whatever the floating tag points at.
 
-On `main` and scheduled runs, a failure opens (or comments on) an issue titled "Main build is failing: latest is not being updated", which notifies the repository's watchers. The next successful run closes it.
+On `main` and scheduled runs, each variant that isn't published opens (or comments on) an issue titled "Main build is failing: latest is not being updated" (or `bridges`), assigned to and mentioning the repository owner. The next run that publishes that variant closes it. A failed, rejected or expired release, and repository protections that are switched off, get their own issues the same way.
 
-Publishing happens only if every platform passed. `ci/publish.sh` then:
+A variant is published only if all of its own builds, pushes and smoke tests passed. `ci/publish.sh` then:
 
 1. Creates the multi-platform index with only a `sha-<commit>` tag, and checks that it references exactly the digests that were tested and scanned.
 2. Signs the index and each platform image with keyless cosign (the GitHub OIDC identity of this workflow on `main`).
 3. Attests each platform's SPDX SBOM (Syft), vulnerability report (Trivy, cosign-vuln format) and OpenVEX statements (`ci/vex.sh`), and adds GitHub build provenance for the index.
 4. Runs `scripts/verify-image.sh` against the digest. Only if every signature and attestation verifies does it move `arti-<version>` and `<YYYY-MM-DD>`, and it then checks that each tag resolves to the signed digest.
-5. The `release` job, in the `release` environment, waits for approval, verifies the digest again, and only then moves `latest` (or `bridges`). A push to `main` alone therefore can't change what deployments and the Pi updater pull.
+5. The `release` job, in the `release` environment, waits for approval (once a required reviewer is configured), verifies the digest again, and only then moves `latest` and `bridges`. It refuses to move a tag to an image scanned earlier than the one the tag points at, so re-running or late-approving an old run can't roll a tag back.
 
 Where the results go:
 
 - **Images and attestations:** GHCR. Signatures, SBOMs and vulnerability reports are attached to each image as OCI referrers, or as `sha256-…` tags on registries without the referrers API.
 - **Code scanning:** Trivy and Grype SARIF per platform, in the Security tab.
-- **Workflow artifacts** (90 days): `scan-<arch>` holds all scan outputs, both SBOM formats (SPDX and CycloneDX) and the gate summary. `verified-attestations` holds the SBOMs and reports as extracted from the signed attestations.
-- **Run summary:** per-platform scan counts, digests and tags, plus a drift report from `scripts/bump-versions.sh` for Arti, lyrebird and every pinned tool.
+- **Workflow artifacts** (90 days): `scan-<variant>-<arch>` holds all scan outputs, both SBOM formats (SPDX and CycloneDX) and the gate summary. `verified-attestations-<variant>` holds the SBOMs and reports as extracted from the signed attestations.
+- **Run summary:** per-platform scan counts, digests and tags. Version and tool-pin drift is reported by the weekly bump workflow.
 
 ### VEX
 
@@ -194,11 +202,11 @@ Both scanners were tested to suppress the `rsa` finding this way, by platform di
 
 Main-branch builds set `SOURCE_DATE_EPOCH` to the commit time and use BuildKit's `rewrite-timestamp`. That way, file times and the image creation time don't depend on when the build ran. A consequence: an image's "created" time is its commit's time, even for a weekly rebuild.
 
-`.github/workflows/repro.yml` (monthly, or on demand) checks the result:
+`.github/workflows/repro.yml` (twice a month, or on demand) checks the published image, not just the build:
 
-1. It builds the default amd64 image twice, on two runners, with no cache and the same verified base digests.
-2. `ci/repro-fingerprint.sh` fingerprints both builds: the manifest, the config, each layer, and the sha256 of `/usr/bin/arti` and `/usr/bin/healthcheck`.
-3. It compares them. The workflow fails if either binary differs. The whole image can still differ if Wolfi publishes a new `sqlite-libs` between the two builds.
+1. For each platform of the image tagged `latest`, it reads the inputs the build recorded in the image's labels: the commit, the four base-image digests and the creation time.
+2. It checks out that commit and rebuilds with exactly those inputs on a fresh runner (amd64 and arm64).
+3. It compares the rebuild with the published image. The workflow fails unless `/usr/bin/arti` and `/usr/bin/healthcheck` are bit-for-bit identical, and reports whether the whole manifest is. The manifest can differ if Wolfi has published a new `sqlite-libs` since. Images published before the base digests were recorded (before 2026-12-16) can't be rebuilt exactly and are skipped.
 
 ### Verifying an image
 
@@ -206,20 +214,21 @@ Main-branch builds set `SOURCE_DATE_EPOCH` to the commit time and use BuildKit's
 scripts/verify-image.sh ghcr.io/<owner>/<repo>:latest ./attestations
 ```
 
-This checks the keyless signature on the index and each platform, the SBOM, vulnerability and VEX attestations (a missing VEX is a warning: images published before 2026-12-07 have none), and the GitHub build provenance (needs `gh`, logged in). It accepts only signatures from `build.yml` on `refs/heads/main` of the repository in the image path, and rejects provenance from self-hosted runners. With a directory argument, it writes each platform's verified SBOM, vulnerability report and VEX there. It needs docker (buildx), cosign 3.x and jq.
+This checks the keyless signature on the index and each platform, the SBOM, vulnerability and VEX attestations (a missing VEX is a warning: images published before 2026-12-07 have none), and the GitHub build provenance (repository, ref, GitHub-hosted runner), all with cosign: `gh` is not needed. It accepts only signatures from `build.yml` on `refs/heads/main` of the repository in the image path, and rejects provenance from self-hosted runners. With a directory argument, it writes each platform's verified SBOM, vulnerability report and VEX there. It needs docker (buildx), cosign 3.x and jq.
 
 ### Setting up the repository
 
-- **Release approvals**: in **Settings > Environments**, open (or create) `release`, add yourself under **Required reviewers**, and limit **Deployment branches** to `main`. Until a reviewer is set, the release job runs without waiting. GitHub notifies reviewers when a run is waiting; approve it from the run page.
-- **Branch ruleset on `main`**: `.github/rulesets/main.json` requires a pull request and the ten CI checks (from GitHub Actions only), and blocks force pushes and deletion. Admins may bypass only through a pull request, so nothing, including a token acting as you, can push straight to `main`. Load it with **Settings > Rules > Rulesets > New ruleset > Import a ruleset**, or `gh api -X POST repos/<owner>/<repo>/rulesets --input .github/rulesets/main.json`. Without a second reviewer, the ruleset can't stop someone holding your own credentials; the release approval is the human check that remains.
+- **Release approvals** (not on by default): in **Settings > Environments**, open `release`, add yourself under **Required reviewers**, and limit **Deployment branches** to `main`. Until a reviewer is set, the release job runs without waiting and a push to `main` is built, signed and released with no human step. GitHub notifies reviewers when a run is waiting; approve it from the run page.
+- **Branch ruleset on `main`** (not on by default): `.github/rulesets/main.json` requires a pull request and the CI checks (from GitHub Actions only), and blocks force pushes and deletion. Load it with **Settings > Rules > Rulesets > New ruleset > Import a ruleset**, or `gh api -X POST repos/<owner>/<repo>/rulesets --input .github/rulesets/main.json`.
+- **What those two do and don't give you**: the build workflow keeps an issue ("Repository protections are not switched on") open while either is missing. Even with both on, they don't stop someone holding your own credentials: an admin token can merge its own pull request and approve its own release. If automation or AI agents act in this repository, give them a separate identity (a fine-grained token or GitHub App with contents and pull-request access only), so that the approval is a check by a person.
 - Actions only needs the default read-only `GITHUB_TOKEN`; each job requests what it uses. The workflow sets `permissions: {}` and pins every action to a commit SHA, and Dependabot (`.github/dependabot.yml`) keeps those pins current with a 7-day cooldown.
 - The first publish creates a private GHCR package. Make it public in the package settings if you want anonymous pulls. It links to the repository through the `org.opencontainers.image.source` label.
 - `ubuntu-24.04-arm` runners are free on public repositories. On private repositories they have 2 vCPUs and use the plan's included Actions minutes.
 - Code scanning needs a public repository or GitHub Advanced Security. Without it the SARIF upload is skipped, and the SARIF is still in the artifact.
-- Require the `Lint`, `Resolve and verify base images`, `Build …` and `Smoke …` checks (four of each: amd64, arm64, and their `(bridges)` variants) in branch protection for `main`.
+- The ruleset requires `Resolve and verify base images`, `Lint`, `Push rehearsal`, and the four `Build …` and four `Smoke …` checks (amd64, arm64, and their `(bridges)` variants).
 - GitHub disables scheduled workflows after 60 days without repository activity. Re-enable the workflow from the Actions tab if that happens.
-- On `main`, each build pushes platform images by digest before testing them. A run that fails the smoke test or gate leaves those untagged, unsigned digests in GHCR. Nothing references them; a GHCR retention policy or cleanup action can remove untagged versions.
-- Harden-Runner runs in `block` mode for every job except the smoke test: each job lists the endpoints it may reach in `allowed-endpoints`, and any other connection fails. The smoke test stays in `audit` mode because a live Tor bootstrap connects to relays on arbitrary addresses and ports; that's why it is a separate job with only read permissions. If a job fails on a blocked endpoint, the Harden-Runner summary names it.
+- On `main`, platform images are pushed by digest before the smoke test. A run that fails the smoke test leaves those untagged, unsigned digests in GHCR. Nothing references them; a GHCR retention policy or cleanup can remove them.
+- Harden-Runner runs in `block` mode for every job in every workflow except the smoke test: each job lists the endpoints it may reach in `allowed-endpoints`, and any other connection fails. This limits where a compromised step can connect; it doesn't stop one from writing to a multi-tenant service on the list (GitHub, a registry, a storage bucket), which is why the jobs holding write tokens are kept small. The smoke test stays in `audit` mode because a live Tor bootstrap connects to relays on arbitrary addresses and ports; it has read-only permissions. If a job fails on a blocked endpoint, the Harden-Runner summary names it. A new version of an action can need a new endpoint; its Dependabot pull request then fails until the list is updated.
 
 ### Running the CI steps locally
 

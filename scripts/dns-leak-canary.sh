@@ -9,6 +9,11 @@
 # Pi-hole must never see it; if it does, the client resolved the name itself
 # and its upstream resolver learned the target.
 #
+# Scope: the only signal is Pi-hole's query log. A client that resolves over
+# DNS-over-HTTPS, a hard-coded resolver or IPv6 leaks without Pi-hole seeing
+# it and is reported as clean here; for such a client, capture port 53/853 on
+# the wire as well (see docs/clients.md).
+#
 # Two built-in tests run first:
 #   curl --socks5-hostname   must NOT leak (the correct client setting)
 #   curl --socks5            MUST leak: a positive control proving this host
