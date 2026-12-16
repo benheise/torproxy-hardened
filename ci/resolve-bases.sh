@@ -52,9 +52,15 @@ for name in RUST_IMAGE GO_IMAGE WOLFI_BASE RUNTIME_BASE; do
     die "signature verification failed for $pinned"
   fi
   # At least one verified signature must be for this repository and digest.
+  # Chainguard writes the claim as the bare repository, or (newer signatures)
+  # as repository@digest; a tag may also appear. Anything else is another
+  # repository.
   if ! jq -e --arg repo "$repo" --arg digest "$digest" 'any(.[];
-        .critical.identity."docker-reference" == $repo
-        and .critical.image."docker-manifest-digest" == $digest)' <<<"$out" >/dev/null; then
+        (.critical.identity."docker-reference" // "") as $r
+        | .critical.image."docker-manifest-digest" == $digest
+        and ($r == $repo or $r == "\($repo)@\($digest)"
+             or (($r | startswith("\($repo):"))
+                 and ($r[($repo | length) + 1:] | test("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}(@" + $digest + ")?$")))))' <<<"$out" >/dev/null; then
     die "$pinned is signed by Chainguard, but not as $repo (claims: $(jq -c '[.[].critical.identity."docker-reference"] | unique' <<<"$out"))"
   fi
   created=$(docker buildx imagetools inspect "$pinned" --format '{{json .Image}}' \
