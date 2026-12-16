@@ -1,5 +1,5 @@
 [Unit]
-Description=Update the torproxy Portainer stack to the newest verified image
+Description=Update the torproxy deployment to the newest verified image
 Documentation=https://github.com/benheise/torproxy-hardened/tree/main/deploy/pi-updater
 Wants=network-online.target
 After=network-online.target docker.service
