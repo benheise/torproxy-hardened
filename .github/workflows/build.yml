@@ -4,18 +4,28 @@
 # Chainguard's signature on each; the builds use those exact digests.
 #
 # Pull requests: build both variants (default; bridges = with lyrebird) for
-# both platforms on native runners, smoke-test with a live Tor bootstrap,
-# scan, check the SBOM policy and apply the vulnerability gate. Nothing is
-# pushed.
+# both platforms on native runners, scan, check the SBOM policy, apply the
+# vulnerability gate and smoke-test with a live Tor bootstrap. Nothing is
+# pushed: no pull-request job has permission to write packages.
 #
 # Main branch (push, weekly schedule, manual run): the same, from a fresh
-# no-cache build. Each platform is pushed by digest only (no tag), tested and
-# scanned as pulled from the registry. Then, per variant, the publish job
-# creates the index, signs it keylessly, attests each platform's SBOM and
-# vulnerability report, adds build provenance, verifies all of it the way a
-# consumer would, and only then moves the tags:
-#   default: latest, arti-<version>, <YYYY-MM-DD>, sha-<commit>
+# no-cache build. Then, per variant: each platform image is pushed by digest
+# only (no tag) and smoke-tested as pulled from the registry; the publish job
+# creates the index, signs it keylessly, attests each platform's SBOM,
+# vulnerability report and VEX, adds build provenance, verifies all of it the
+# way a consumer would, and moves the versioned tags; the release job, after
+# approval, moves the floating tag:
+#   default: latest,  arti-<version>, <YYYY-MM-DD>, sha-<commit>
 #   bridges: bridges, bridges-arti-<version>, bridges-<YYYY-MM-DD>, sha-<commit>-bridges
+#
+# Who can write packages: only the push, publish and release jobs, which never
+# run on pull requests. The build job, which runs the build tooling and the
+# scanners, has no registry credentials on any event.
+#
+# The two variants ship independently. The push, smoke, publish and release
+# jobs check the results of their own variant's jobs (ci/require-jobs.sh)
+# instead of depending on the whole build matrix, so a failure in the bridges
+# variant, whose dependency tree is far larger, never holds back `latest`.
 name: build
 
 on:
@@ -31,33 +41,101 @@ on:
 permissions: {}
 
 # Harden-Runner blocks outbound connections except to each job's listed
-# endpoints, so a compromised action, build tool or dependency can't send
-# secrets or the build somewhere else. The smoke-test job is the exception
-# (audit only): a live Tor bootstrap connects to relays on arbitrary
+# endpoints. That keeps a compromised action, build tool or dependency from
+# reaching an arbitrary server; it does not stop one from writing to a
+# multi-tenant service on the list (GitHub, a registry, a storage bucket), so
+# the jobs that hold write tokens are kept small instead. The smoke-test job
+# is audit-only: a live Tor bootstrap connects to relays on arbitrary
 # addresses and ports. When a job fails on a blocked endpoint, the
-# Harden-Runner summary names it; add it here only if the job legitimately
-# needs it.
+# Harden-Runner summary names it; add it here only if the job needs it.
 
+# Pull requests: a new push cancels the running build. Main: runs don't queue
+# behind each other (a release waiting for approval would otherwise hold up
+# every later build); the publish job serializes per variant instead, and
+# the release step refuses to move a tag backwards.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
   HADOLINT_IMAGE: ghcr.io/hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
-  GO_IMAGE: cgr.dev/chainguard/go:latest
+  # BuildKit, pinned: it builds every image. From Google's Docker Hub mirror,
+  # because Docker Hub's blob CDN hosts vary by region and an egress
+  # allow-list can't follow them.
+  BUILDKIT_IMAGE: mirror.gcr.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+  # Throwaway registry for the pull-request push rehearsal.
+  REGISTRY_IMAGE: ghcr.io/distribution/distribution:3.1.4@sha256:94008c394651b45f139c049c66cb4cdeb419b58bbc209af22d89165896a3813f
   ACTIONLINT_VERSION: v1.7.12
   ZIZMOR_VERSION: 1.32.0
 
 jobs:
+  # Resolve each Chainguard :latest base to one digest for the whole run, and
+  # verify Chainguard's keyless signature on it. Every build job uses exactly
+  # these digests, so all platforms and variants share the same verified bases.
+  bases:
+    name: Resolve and verify base images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # checkout
+    outputs:
+      build-args: ${{ steps.resolve.outputs.build-args }}
+      go-image: ${{ steps.resolve.outputs.go-image }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            cgr.dev:443
+            *.r2.cloudflarestorage.com:443
+            tuf-repo-cdn.sigstore.dev:443
+            rekor.sigstore.dev:443
+            fulcio.sigstore.dev:443
+            timestamp.sigstore.dev:443
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No cosign-release input: the installer's own default version is used,
+      # so a Dependabot update of this pin moves both together.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Resolve and verify
+        id: resolve
+        run: |
+          ci/resolve-bases.sh > bases.txt
+          {
+            echo "build-args<<BASES_EOF"
+            cat bases.txt
+            echo "BASES_EOF"
+            echo "go-image=$(sed -n 's/^GO_IMAGE=//p' bases.txt)"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Base images (signature verified)"
+            echo
+            echo '```'
+            cat bases.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   lint:
     name: Lint
+    needs: bases
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read # checkout
+    env:
+      GO_IMAGE: ${{ needs.bases.outputs.go-image }} # the verified digest
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -96,61 +174,12 @@ jobs:
       - name: zizmor
         run: pipx run "zizmor==${ZIZMOR_VERSION}" --offline --persona pedantic .github/workflows
 
-  # Resolve each Chainguard :latest base to one digest for the whole run, and
-  # verify Chainguard's keyless signature on it. Every build job uses exactly
-  # these digests, so all platforms and variants share the same verified bases.
-  bases:
-    name: Resolve and verify base images
-    needs: lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions: {}
-    outputs:
-      build-args: ${{ steps.resolve.outputs.build-args }}
-    steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: block
-          allowed-endpoints: >
-            api.github.com:443
-            github.com:443
-            objects.githubusercontent.com:443
-            release-assets.githubusercontent.com:443
-            cgr.dev:443
-            *.r2.cloudflarestorage.com:443
-            tuf-repo-cdn.sigstore.dev:443
-            rekor.sigstore.dev:443
-            fulcio.sigstore.dev:443
-            timestamp.sigstore.dev:443
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        with:
-          cosign-release: v3.1.4
-
-      - name: Resolve and verify
-        id: resolve
-        run: |
-          ci/resolve-bases.sh > bases.txt
-          {
-            echo "build-args<<BASES_EOF"
-            cat bases.txt
-            echo "BASES_EOF"
-          } >> "$GITHUB_OUTPUT"
-          {
-            echo "## Base images (signature verified)"
-            echo
-            echo '```'
-            cat bases.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
+  # Build, scan and gate one platform image. No registry credentials: the
+  # image leaves this job as an artifact (an OCI archive, exactly as BuildKit
+  # exported it) for the push and smoke jobs.
   build:
     name: Build ${{ matrix.arch }}${{ matrix.bridges == '1' && ' (bridges)' || '' }}
-    needs: bases
+    needs: [bases, lint]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     strategy:
@@ -165,10 +194,9 @@ jobs:
           - { arch: arm64, runner: ubuntu-24.04-arm, variant: bridges, bridges: "1" }
     permissions:
       contents: read # checkout
-      packages: write # push platform images by digest (main branch only)
       security-events: write # upload SARIF to code scanning
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -197,35 +225,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Image name and source date
+      # The commit time: the build's SOURCE_DATE_EPOCH and its "created" label.
+      - name: Source date
         id: name
         run: |
-          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          mkdir -p image
           echo "epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+          echo "created=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" >> "$GITHUB_OUTPUT"
 
-      # BuildKit from Google's Docker Hub mirror: Docker Hub's blob CDN hosts
-      # vary by region, which an egress allow-list can't follow.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
-      - name: Log in to GHCR
-        if: env.PUBLISH == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Main branch: fresh build (no cache read), pushed by digest only. The
-      # cache is written so pull-request builds start warm.
+      # One build, two exports of the same result: into the local Docker
+      # daemon (scanned below) and as an OCI archive (pushed by the push job;
+      # ci/push.sh checks that both have the same layers).
+      # Main branch: fresh build (no cache read); the cache is written so
+      # pull-request builds start warm.
       # SOURCE_DATE_EPOCH (the commit time) with rewrite-timestamp makes file
       # times and the image creation time independent of when the build ran,
       # so rebuilding a commit from the same bases reproduces the image (the
       # reproducibility workflow checks this).
-      - name: Build and push by digest
-        id: push
-        if: env.PUBLISH == 'true'
+      - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           SOURCE_DATE_EPOCH: ${{ steps.name.outputs.epoch }}
@@ -233,7 +254,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           pull: true
-          no-cache: true
+          no-cache: ${{ env.PUBLISH == 'true' }}
           provenance: false
           sbom: false
           build-args: |
@@ -242,70 +263,41 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}-${{ matrix.variant }}
-          outputs: type=image,name=${{ steps.name.outputs.image }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
+            org.opencontainers.image.created=${{ steps.name.outputs.created }}
+          cache-from: ${{ env.PUBLISH != 'true' && format('type=gha,scope=build-{0}-{1}', matrix.arch, matrix.variant) || '' }}
+          cache-to: ${{ env.PUBLISH == 'true' && format('type=gha,mode=max,scope=build-{0}-{1}', matrix.arch, matrix.variant) || '' }}
+          outputs: |
+            type=docker,name=torproxy:ci,rewrite-timestamp=true
+            type=oci,dest=image/image-oci.tar,rewrite-timestamp=true
 
-      - name: Build (pull request, not pushed)
-        if: env.PUBLISH != 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/${{ matrix.arch }}
-          pull: true
-          provenance: false
-          sbom: false
-          build-args: |
-            WITH_BRIDGES=${{ matrix.bridges }}
-            ${{ needs.bases.outputs.build-args }}
-          cache-from: type=gha,scope=build-${{ matrix.arch }}-${{ matrix.variant }}
-          load: true
-          tags: torproxy:ci
-
-      # On main, everything below tests the image exactly as pushed.
-      - name: Select image under test
-        id: under-test
-        env:
-          IMAGE: ${{ steps.name.outputs.image }}
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          if [ "$PUBLISH" = true ]; then
-            docker pull "$IMAGE@$DIGEST"
-            echo "ref=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=torproxy:ci" >> "$GITHUB_OUTPUT"
-          fi
-
-      # The live-Tor smoke test runs in its own job (below), which can't be
-      # egress-restricted. Pull requests hand it the image as an artifact; on
-      # main it pulls the pushed digest.
+      # Pull requests smoke-test the image from the local daemon's copy.
       - name: Save the image for the smoke test (pull request)
         if: env.PUBLISH != 'true'
-        run: docker save torproxy:ci | gzip -1 > image.tar.gz
+        run: docker save torproxy:ci | gzip -1 > image/image.tar.gz
 
-      - name: Upload the image for the smoke test (pull request)
-        if: env.PUBLISH != 'true'
+      - name: Upload the image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-${{ matrix.variant }}-${{ matrix.arch }}
-          path: image.tar.gz
+          path: image/
           if-no-files-found: error
           retention-days: 1
 
       - name: Scan
         id: scan
-        if: ${{ !cancelled() && steps.under-test.outcome == 'success' }}
+        if: ${{ !cancelled() }}
         env:
-          REF: ${{ steps.under-test.outputs.ref }}
-          DIGEST: ${{ steps.push.outputs.digest }}
           ARCH: ${{ matrix.arch }}
           VARIANT: ${{ matrix.variant }}
         run: |
-          ci/scan.sh "$REF" scan
+          ci/scan.sh torproxy:ci scan
           echo "$ARCH" > scan/platform
           echo "$VARIANT" > scan/variant
-          if [ -n "$DIGEST" ]; then echo "$DIGEST" > scan/digest; fi
+          # Layer IDs of the scanned image: the push job requires the pushed
+          # image to have exactly these.
+          docker image inspect torproxy:ci --format '{{json .RootFS.Layers}}' > scan/diff_ids.json
 
-      - name: SBOM policy (no vendored C, system SQLite, variant contents)
+      - name: SBOM policy (no vendored xz, zstd or SQLite; variant contents)
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         env:
           VARIANT: ${{ matrix.variant }}
@@ -320,21 +312,18 @@ jobs:
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         continue-on-error: true
         env:
-          IMAGE: ${{ steps.name.outputs.image }}
+          IMAGE: ghcr.io/${{ github.repository }}
           FLOATING: ${{ matrix.variant == 'bridges' && 'bridges' || 'latest' }}
           ARCH: ${{ matrix.arch }}
         run: |
           if ci/gate.sh scan; then exit 0; fi
-          # The variant's published image; the first bridges run falls back to
-          # latest, which included lyrebird before the variants split.
-          for published in "$IMAGE:$FLOATING" "$IMAGE:latest"; do
-            echo "Strict gate blocked; comparing with the published $published (linux/$ARCH)"
-            if docker pull -q --platform "linux/$ARCH" "$published"; then
-              ci/scan.sh "$published" baseline
-              BASELINE=baseline ci/gate.sh scan
-              exit $?
-            fi
-          done
+          published="${IMAGE,,}:$FLOATING"
+          echo "Strict gate blocked; comparing with the published $published (linux/$ARCH)"
+          if docker pull -q --platform "linux/$ARCH" "$published"; then
+            ci/scan.sh "$published" baseline
+            BASELINE=baseline ci/gate.sh scan
+            exit $?
+          fi
           echo "::warning::No published image to compare with; the strict gate applies."
           exit 1
 
@@ -343,12 +332,9 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           VARIANT: ${{ matrix.variant }}
-          REF: ${{ steps.under-test.outputs.ref }}
         run: |
           {
             echo "## linux/$ARCH ($VARIANT)"
-            echo
-            echo "Image: \`$REF\`"
             echo
             cat scan/summary.md
           } >> "$GITHUB_STEP_SUMMARY"
@@ -358,7 +344,7 @@ jobs:
       - name: Upload Trivy results to code scanning
         if: ${{ !cancelled() && steps.scan.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: scan/trivy.sarif
           category: trivy-${{ matrix.arch }}-${{ matrix.variant }}
@@ -368,7 +354,7 @@ jobs:
       - name: Upload Grype results to code scanning
         if: ${{ !cancelled() && steps.scan.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: scan/grype.sarif
           category: grype-${{ matrix.arch }}-${{ matrix.variant }}
@@ -388,18 +374,149 @@ jobs:
           echo "::error::New fixable HIGH/CRITICAL findings; see the job summary. Waivers go in ci/allowlist.txt."
           exit 1
 
-      - name: Warn on inherited findings
+      - name: Warn on inherited and unrated findings
         if: ${{ !cancelled() && steps.gate.outcome == 'success' }}
         run: |
           if [ "$(cat scan/gate.txt 2>/dev/null)" = pass-no-regression ]; then
             echo "::warning::Fixable HIGH/CRITICAL findings remain (also in the published image); see the job summary."
           fi
+          if [ "$(cat scan/unrated.txt 2>/dev/null || echo 0)" != 0 ]; then
+            echo "::warning::Fixable findings without a severity rating; see the job summary."
+          fi
+
+  # Main branch only: push one platform image by digest. This is the first
+  # job with permission to write packages, and it runs no build tooling: it
+  # checks that the archive is the image that was scanned, and copies it.
+  push:
+    name: Push ${{ matrix.arch }}${{ matrix.variant == 'bridges' && ' (bridges)' || '' }}
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'skipped' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, bridges]
+        arch: [amd64, arm64]
+    permissions:
+      contents: read # checkout
+      packages: write # push the platform image by digest
+      actions: read # read this run's job results
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require this image's build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          BUILD_JOB: Build ${{ matrix.arch }}${{ matrix.variant == 'bridges' && ' (bridges)' || '' }}
+        run: ci/require-jobs.sh "$BUILD_JOB"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.variant }}-${{ matrix.arch }}
+          path: image
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan-${{ matrix.variant }}-${{ matrix.arch }}
+          path: scan
+
+      - name: Push by digest
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ github.token }}
+          REGISTRY_AUTH_FILE: ${{ runner.temp }}/registry-auth.json
+          OUT: digest
+        run: |
+          skopeo login ghcr.io --username "$ACTOR" --password-stdin <<<"$TOKEN"
+          ci/push.sh image/image-oci.tar "${IMAGE,,}" scan
+          skopeo logout ghcr.io
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.variant }}-${{ matrix.arch }}
+          path: digest/digest
+          if-no-files-found: error
+          retention-days: 30
+
+  # Pull requests can't push, so they rehearse the push step against a
+  # throwaway registry inside the job: the same script, the runner's own
+  # skopeo, no credentials.
+  push-rehearsal:
+    name: Push rehearsal
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'skipped' && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # checkout
+      actions: read # read this run's job results
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require the image's build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: ci/require-jobs.sh "Build amd64"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-default-amd64
+          path: image
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan-default-amd64
+          path: scan
+
+      - name: Push to a throwaway registry and pull it back
+        env:
+          SKOPEO_DEST_ARGS: --dest-tls-verify=false
+          OUT: digest
+        run: |
+          docker run -d --name registry -p 127.0.0.1:5000:5000 "$REGISTRY_IMAGE"
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break; sleep 1; done
+          ci/push.sh image/image-oci.tar localhost:5000/torproxy-rehearsal scan
+          docker pull "localhost:5000/torproxy-rehearsal@$(cat digest/digest)"
 
   # Live Tor bootstrap through the image exactly as built (pull request) or
   # pushed (main). Audit-only egress: Tor relays are on arbitrary addresses.
   smoke:
     name: Smoke ${{ matrix.arch }}${{ matrix.bridges == '1' && ' (bridges)' || '' }}
-    needs: build
+    needs: [build, push]
+    # Runs when any build leg ran; each leg then requires its own image.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
@@ -412,9 +529,9 @@ jobs:
           - { arch: arm64, runner: ubuntu-24.04-arm, variant: bridges, bridges: "1" }
     permissions:
       contents: read # checkout
-      packages: read # pull the pushed digest (main branch only)
+      actions: read # read this run's job results
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
@@ -422,35 +539,43 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download the scan (main branch; holds the pushed digest)
+      # Main: the pushed image. Pull request: the built image.
+      - name: Require this image's build (and push)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SUFFIX: ${{ matrix.arch }}${{ matrix.bridges == '1' && ' (bridges)' || '' }}
+        run: |
+          if [ "$PUBLISH" = true ]; then
+            ci/require-jobs.sh "Build $SUFFIX" "Push $SUFFIX"
+          else
+            ci/require-jobs.sh "Build $SUFFIX"
+          fi
+
+      - name: Download the pushed digest (main branch)
         if: env.PUBLISH == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: scan-${{ matrix.variant }}-${{ matrix.arch }}
-          path: scan
+          name: digest-${{ matrix.variant }}-${{ matrix.arch }}
+          path: digest
 
       - name: Download the image (pull request)
         if: env.PUBLISH != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: image-${{ matrix.variant }}-${{ matrix.arch }}
+          path: image
 
-      - name: Log in to GHCR
-        if: env.PUBLISH == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
+      # The package is public, so the pull needs no credentials.
       - name: Select image under test
         id: under-test
         run: |
           if [ "$PUBLISH" = true ]; then
-            ref="ghcr.io/${GITHUB_REPOSITORY,,}@$(cat scan/digest)"
+            ref="ghcr.io/${GITHUB_REPOSITORY,,}@$(cat digest/digest)"
             docker pull "$ref"
           else
-            gunzip -c image.tar.gz | docker load
+            gunzip -c image/image.tar.gz | docker load
             ref=torproxy:ci
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -463,21 +588,33 @@ jobs:
 
   publish:
     name: Sign, attest and publish (${{ matrix.variant }})
-    needs: [build, smoke]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [build, push, smoke]
+    # Runs whenever the builds ran, even if a leg failed: the first step
+    # requires this variant's own six jobs, so each variant ships on its own
+    # results.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         variant: [default, bridges]
+    # One publish per variant at a time, so two runs can't interleave tag moves.
+    concurrency:
+      group: publish-${{ matrix.variant }}
+      cancel-in-progress: false
     permissions:
       contents: read # checkout
       packages: write # create the index, push signatures and attestations, move tags
       id-token: write # keyless signing and provenance (Sigstore via GitHub OIDC)
       attestations: write # GitHub build provenance
+      actions: read # read this run's job results
+    # Each leg sets only its own variant's key.
+    outputs:
+      default: ${{ steps.handoff.outputs.default }}
+      bridges: ${{ steps.handoff.outputs.bridges }}
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -486,24 +623,31 @@ jobs:
             uploads.github.com:443
             objects.githubusercontent.com:443
             release-assets.githubusercontent.com:443
+            raw.githubusercontent.com:443
             results-receiver.actions.githubusercontent.com:443
             *.blob.core.windows.net:443
             *.actions.githubusercontent.com:443
             ghcr.io:443
-            mirror.gcr.io:443
             pkg-containers.githubusercontent.com:443
             tuf-repo-cdn.sigstore.dev:443
             rekor.sigstore.dev:443
             fulcio.sigstore.dev:443
             timestamp.sigstore.dev:443
-            index.crates.io:443
-            gitlab.torproject.org:443
-            proxy.golang.org:443
-            pypi.org:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Require this variant's builds, pushes and smoke tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SUFFIX: ${{ matrix.variant == 'bridges' && ' (bridges)' || '' }}
+        run: >-
+          ci/require-jobs.sh "Build amd64$SUFFIX" "Build arm64$SUFFIX"
+          "Push amd64$SUFFIX" "Push arm64$SUFFIX"
+          "Smoke amd64$SUFFIX" "Smoke arm64$SUFFIX"
 
       - name: Image name
         id: name
@@ -514,22 +658,31 @@ jobs:
           pattern: scan-${{ matrix.variant }}-*
           path: scans
 
-      # BuildKit from Google's Docker Hub mirror: Docker Hub's blob CDN hosts
-      # vary by region, which an egress allow-list can't follow.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          pattern: digest-${{ matrix.variant }}-*
+          path: digests
 
+      - name: Attach each pushed digest to its scan
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          for arch in amd64 arm64; do
+            cp "digests/digest-$VARIANT-$arch/digest" "scans/scan-$VARIANT-$arch/digest"
+          done
+
+      # No BuildKit here: creating an index and moving tags are registry
+      # operations (docker buildx imagetools), which need no builder.
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        with:
-          cosign-release: v3.1.4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      # The index gets the sha-<commit> tag here, before it is signed: treat
+      # that tag as a build candidate, not as a verified release.
       - name: Create the multi-platform index (candidate tag only)
         id: index
         env:
@@ -539,7 +692,7 @@ jobs:
           VARIANT: ${{ matrix.variant }}
         run: ci/publish.sh index
 
-      - name: Sign, and attest SBOM and vulnerability report per platform
+      - name: Sign, and attest SBOM, vulnerability report and VEX per platform
         env:
           IMAGE: ${{ steps.name.outputs.image }}
           DIGEST: ${{ steps.index.outputs.digest }}
@@ -553,15 +706,14 @@ jobs:
           push-to-registry: true
 
       # Verifies signature, SBOMs, vulnerability reports and provenance before
-      # any public tag moves, then checks every tag resolves to the signed digest.
-      - name: Verify and promote tags
+      # any versioned tag moves, then checks every tag resolves to the signed digest.
+      - name: Verify and promote the versioned tags
         id: promote
         env:
           IMAGE: ${{ steps.name.outputs.image }}
           DIGEST: ${{ steps.index.outputs.digest }}
           SHA: ${{ github.sha }}
           VARIANT: ${{ matrix.variant }}
-          GH_TOKEN: ${{ github.token }}
         run: ci/publish.sh promote "$DIGEST"
 
       - name: Summary
@@ -578,22 +730,16 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| Image | \`$IMAGE\` |"
-            echo "| Index digest | \`$DIGEST\` |"
+            echo "| Index digest | \`${DIGEST:-none}\` |"
             echo "| Tags | ${TAGS:-not promoted} |"
             for dir in scans/scan-*; do
-              echo "| linux/$(cat "$dir/platform") | \`$(cat "$dir/digest")\` |"
+              [ -s "$dir/digest" ] && echo "| linux/$(cat "$dir/platform") | \`$(cat "$dir/digest")\` |"
             done
             echo
             echo "Verify before deploying:"
             echo
             echo '```sh'
             echo "scripts/verify-image.sh $IMAGE@$DIGEST"
-            echo '```'
-            echo
-            echo "## Pinned versions"
-            echo
-            echo '```'
-            scripts/bump-versions.sh 2>&1 || echo "version check failed (network?)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -607,76 +753,51 @@ jobs:
           retention-days: 90
 
       - name: Hand the verified digest to the release job
+        id: handoff
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
-        run: mkdir -p release && echo "$DIGEST" > release/digest
+          VARIANT: ${{ matrix.variant }}
+        run: echo "$VARIANT=$DIGEST" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-${{ matrix.variant }}
-          path: release/digest
-          if-no-files-found: error
-          retention-days: 30
-
-  # Moves the floating tag consumers follow (latest, bridges), including the
-  # Pi's verify-and-update timer. It runs in the `release` environment: with
-  # required reviewers set on it (Settings > Environments > release), every
-  # move waits for a person to approve it, so a push to main alone can't
-  # change what deployments pull. The versioned tags (arti-<version>, <date>,
-  # sha-<commit>) are already published, signed and verified by then.
+  # Moves the floating tags consumers follow (latest, bridges), including the
+  # host-side verify-and-update timer. It runs in the `release` environment:
+  # with required reviewers set on it (Settings > Environments > release),
+  # every move waits for a person to approve it. The versioned tags
+  # (arti-<version>, <date>, sha-<commit>) are already published, signed and
+  # verified by then.
+  # One job, one approval: it releases each variant that was published in
+  # this run and skips a variant that wasn't. ci/publish.sh refuses to move a
+  # tag to an older image, so approving an old run late can't roll it back.
   release:
-    name: Release (${{ matrix.variant }})
+    name: Release
     needs: publish
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && (needs.publish.outputs.default != '' || needs.publish.outputs.bridges != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [default, bridges]
     permissions:
       contents: read # checkout
-      packages: write # move the floating tag
-      attestations: read # verify build provenance
+      packages: write # move the floating tags
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
             api.github.com:443
             github.com:443
-            uploads.github.com:443
             objects.githubusercontent.com:443
             release-assets.githubusercontent.com:443
-            results-receiver.actions.githubusercontent.com:443
-            *.blob.core.windows.net:443
-            *.actions.githubusercontent.com:443
+            raw.githubusercontent.com:443
             ghcr.io:443
-            mirror.gcr.io:443
             pkg-containers.githubusercontent.com:443
             tuf-repo-cdn.sigstore.dev:443
             rekor.sigstore.dev:443
             fulcio.sigstore.dev:443
             timestamp.sigstore.dev:443
-            index.crates.io:443
-            gitlab.torproject.org:443
-            proxy.golang.org:443
-            pypi.org:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-${{ matrix.variant }}
-          path: release
-
-      # BuildKit from Google's Docker Hub mirror (see the build job).
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -684,59 +805,139 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        with:
-          cosign-release: v3.1.4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Verify again and move the floating tag
+      - name: Verify again and move the floating tags
         env:
           IMAGE: ghcr.io/${{ github.repository }}
-          VARIANT: ${{ matrix.variant }}
-          GH_TOKEN: ${{ github.token }}
+          DEFAULT_DIGEST: ${{ needs.publish.outputs.default }}
+          BRIDGES_DIGEST: ${{ needs.publish.outputs.bridges }}
         run: |
-          IMAGE=${IMAGE,,}
-          digest=$(cat release/digest)
-          IMAGE=$IMAGE ci/publish.sh release "$digest"
-          tag=latest; [ "$VARIANT" = bridges ] && tag=bridges
-          echo "## Released: \`$IMAGE:$tag\` -> \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          export IMAGE=${IMAGE,,}
+          release() { # VARIANT TAG DIGEST
+            if [ -z "$3" ]; then
+              echo "## Not released: \`$IMAGE:$2\` (the $1 variant was not published in this run)" >> "$GITHUB_STEP_SUMMARY"
+              return 0
+            fi
+            VARIANT=$1 ci/publish.sh release "$3"
+            echo "## Released: \`$IMAGE:$2\` -> \`$3\`" >> "$GITHUB_STEP_SUMMARY"
+          }
+          release default latest "$DEFAULT_DIGEST"
+          release bridges bridges "$BRIDGES_DIGEST"
 
-  # A failed main or scheduled run means `latest` is not being updated, so it
-  # must not be silent: open (or comment on) a tracking issue, which notifies
-  # the repository's watchers, and close it when a later run succeeds.
-  alert:
-    name: Report main-branch status
-    needs: [lint, bases, build, smoke, publish]
-    if: ${{ always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+  # A release that failed, was rejected or timed out waiting for approval
+  # leaves a floating tag behind: say so.
+  release-alert:
+    name: Report a failed release
+    needs: release
+    if: ${{ always() && needs.release.result == 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      issues: write # open, comment on and close the tracking issue
+      contents: read # checkout
+      issues: write # open or comment on the tracking issue
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
             api.github.com:443
             github.com:443
 
-      - name: Open, update or close the tracking issue
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Open or update the tracking issue
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          ci/alert.sh open "Release job failed: a floating tag was not moved"
+          "The release job failed, was rejected or expired in $RUN_URL. The images are published
+          under their versioned tags, but \`latest\` and/or \`bridges\` may still point at the
+          previous image. Close this issue once a later release has moved them."
+
+  # A failed main or scheduled run means a variant is not being updated, so it
+  # must not be silent: open (or comment on) a tracking issue per variant,
+  # assigned to the repository owner, and close it when a later run publishes
+  # that variant. It doesn't wait for the release job, which may be waiting
+  # for approval; that has its own report above.
+  # The same job reports two more conditions that otherwise only show in logs:
+  # fixable findings carried over from the published image, and repository
+  # protections (the main-branch ruleset, the release reviewer) that are off.
+  alert:
+    name: Report main-branch status
+    needs: [bases, lint, build, push, smoke, publish]
+    if: ${{ always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # checkout; read the branch rules
+      issues: write # open, comment on and close the tracking issues
+      actions: read # download the scan artifacts; read the release environment
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Variants published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_DIGEST: ${{ needs.publish.outputs.default }}
+          BRIDGES_DIGEST: ${{ needs.publish.outputs.bridges }}
+          RESULTS: bases=${{ needs.bases.result }} lint=${{ needs.lint.result }} build=${{ needs.build.result }} push=${{ needs.push.result }} smoke=${{ needs.smoke.result }} publish=${{ needs.publish.result }}
           EVENT: ${{ github.event_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          title="Main build is failing: latest is not being updated"
-          num=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
-            --jq "map(select(.title == \"$title\"))[0].number // empty")
-          if [[ " $RESULTS " == *" failure "* ]]; then
-            body="The $EVENT run failed: $RUN_URL (job results: $RESULTS). Until a run passes, the \`latest\` tag stays on the previous image."
-            if [[ -n "$num" ]]; then
-              gh issue comment "$num" --body "$body"
+          report() { # VARIANT TAG DIGEST
+            local title="Main build is failing: $2 is not being updated"
+            if [ -n "$3" ]; then
+              ci/alert.sh close "$title" "Resolved: $RUN_URL published the $1 variant ($3)."
             else
-              gh issue create --title "$title" --body "$body"
+              ci/alert.sh open "$title" "The $EVENT run $RUN_URL did not publish the $1 variant ($RESULTS). Until a run publishes it, the \`$2\` tag stays on the previous image."
             fi
-          elif [[ -n "$num" ]]; then
-            gh issue close "$num" --comment "Resolved: $RUN_URL passed and published."
+          }
+          report default latest "$DEFAULT_DIGEST"
+          report bridges bridges "$BRIDGES_DIGEST"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        with:
+          pattern: scan-*
+          path: scans
+
+      - name: Findings carried over from the published image
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Fixable HIGH/CRITICAL findings are being shipped"
+          carried=$(grep -l pass-no-regression scans/*/gate.txt 2>/dev/null | sed 's#scans/scan-\(.*\)/gate.txt#\1#' | tr '\n' ' ' || true)
+          if [ -n "$carried" ]; then
+            ci/alert.sh open "$title" "The vulnerability gate passed in no-regression mode for: $carried($RUN_URL). The image has fixable HIGH or CRITICAL findings that the published image also has. They don't block publishing, but they need a fix (a dependency bump or a waiver with an expiry in \`ci/allowlist.txt\`); the job summaries list them."
+          elif ls scans/*/gate.txt >/dev/null 2>&1; then
+            ci/alert.sh close "$title" "Resolved: no carried-over findings in $RUN_URL."
           fi
+
+      - name: Repository protections
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ci/check-protections.sh

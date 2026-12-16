@@ -14,8 +14,11 @@
 #                                    bridges: bridges-arti-<version>, bridges-<YYYY-MM-DD>
 #   ci/publish.sh release DIGEST   verify again, then move the floating tag that
 #                                  consumers follow (default: latest, bridges:
-#                                  bridges). CI runs this in the protected
-#                                  `release` environment, after approval.
+#                                  bridges). It refuses to move the tag to an
+#                                  image scanned earlier than the one the tag
+#                                  points at (ALLOW_ROLLBACK=1 overrides). CI
+#                                  runs this in the protected `release`
+#                                  environment, after approval.
 #
 # Env: IMAGE (registry/name, no tag), SHA (commit), SOURCE (repository URL),
 #      VARIANT (default | bridges; default: default),
@@ -110,8 +113,22 @@ case $cmd in
 
   release)
     digest=${2:?usage: publish.sh release DIGEST}
-    COSIGN_KEY=${TEST_PUBLIC_KEY:-} COSIGN_IGNORE_TLOG=${TEST_PUBLIC_KEY:+1} \
-      "$root/scripts/verify-image.sh" "$IMAGE@$digest"
+    tmp=$(mktemp -d)
+    scan_time() { # DIGEST NAME -> newest signed scan time (epoch) of a verified image
+      COSIGN_KEY=${TEST_PUBLIC_KEY:-} COSIGN_IGNORE_TLOG=${TEST_PUBLIC_KEY:+1} \
+        "$root/scripts/verify-image.sh" "$IMAGE@$1" "$tmp/$2" >&2 || return 1
+      jq -rs 'map(.metadata.scanFinishedOn | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) | max' "$tmp/$2"/vuln-*.json
+    }
+    new_time=$(scan_time "$digest" new) || die "verification failed for $IMAGE@$digest"
+    # Never move a floating tag backwards. Re-running an old run's release
+    # job, or a release approved out of order, would otherwise put an older
+    # (validly signed) image back under the tag deployments follow.
+    current=$(digest_of "$IMAGE:$floating" 2>/dev/null || true)
+    if [[ "$current" =~ ^sha256: && "$current" != "$digest" && "${ALLOW_ROLLBACK:-0}" != 1 ]]; then
+      if cur_time=$(scan_time "$current" current 2>/dev/null) && (( new_time <= cur_time )); then
+        die "refusing to move $IMAGE:$floating back: $digest was scanned $(date -u -d "@$new_time" +%FT%TZ), the current $current $(date -u -d "@$cur_time" +%FT%TZ) (ALLOW_ROLLBACK=1 overrides)"
+      fi
+    fi
     docker buildx imagetools create --tag "$IMAGE:$floating" "$IMAGE@$digest"
     got=$(digest_of "$IMAGE:$floating")
     [[ "$got" == "$digest" ]] || die "$IMAGE:$floating resolves to $got, not the signed digest $digest"

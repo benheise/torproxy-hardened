@@ -39,8 +39,11 @@ ARG LYREBIRD_MODULE_VERSION=v0.0.0-20261201155143-0332f937b740
 # (via snowflake): lyrebird 0.10.1 pins v3.1.13, but GHSA-hhpj-h56m-9f2p
 # (critical) and GHSA-cqhp-ggp7-58qj (high) are fixed only in v3.1.14. They
 # have no GO- IDs yet, so govulncheck can't see them; Trivy and Grype do.
-# Drop entries once upstream lyrebird includes them.
-ARG LYREBIRD_DEP_BUMPS="github.com/pion/dtls/v3@v3.1.16"
+# golang.org/x/net: lyrebird 0.10.1 resolves v0.62.0, which govulncheck finds
+# reachable for GO-2026-7051 (IDNA CPU exhaustion; meek and snowflake), fixed
+# in v0.64.0. scripts/bump-versions.sh --apply raises each entry to its
+# module's latest release. Drop entries once upstream lyrebird includes them.
+ARG LYREBIRD_DEP_BUMPS="github.com/pion/dtls/v3@v3.1.16 golang.org/x/net@v0.65.0"
 # Fail the build if govulncheck finds reachable vulnerabilities in the Go
 # binaries. Override only deliberately: --build-arg GOVULNCHECK=0
 ARG GOVULNCHECK=1
@@ -165,7 +168,7 @@ RUN --mount=type=secret,id=ca,required=false \
 
 # ------------------------------------------------------------------------------
 FROM ${RUNTIME_BASE} AS final-common
-ARG ARTI_VERSION RUNTIME_BASE
+ARG ARTI_VERSION RUNTIME_BASE RUST_IMAGE GO_IMAGE WOLFI_BASE
 COPY --link --from=rootfs      /delta/ /
 COPY --link --from=arti        /out/bin/arti /usr/bin/arti
 COPY --link --from=healthcheck /out/healthcheck /usr/bin/healthcheck
@@ -173,15 +176,30 @@ COPY --link arti.toml /etc/arti/arti.toml
 
 LABEL org.opencontainers.image.title="torproxy-arti" \
       org.opencontainers.image.description="Arti (Rust Tor client) SOCKS5 proxy on Chainguard glibc-dynamic (non-root, no shell)" \
+      org.opencontainers.image.vendor="torproxy-hardened" \
+      org.opencontainers.image.authors="https://github.com/benheise/torproxy-hardened" \
+      org.opencontainers.image.url="https://github.com/benheise/torproxy-hardened" \
       org.opencontainers.image.base.name="${RUNTIME_BASE}" \
+      dev.torproxy.base.rust="${RUST_IMAGE}" \
+      dev.torproxy.base.go="${GO_IMAGE}" \
+      dev.torproxy.base.wolfi="${WOLFI_BASE}" \
       dev.torproxy.arti.version="${ARTI_VERSION}"
+# The base.* labels record every image the build used (digests, in CI), so a
+# published image can be rebuilt from the same inputs and compared. The
+# dev.chainguard.* labels and image.created come from the runtime base; CI
+# sets image.created to the commit time.
 
 USER 65532:65532
 EXPOSE 9050/tcp
 # Arti shuts down cleanly on SIGINT; as PID 1 it does not act on SIGTERM.
 STOPSIGNAL SIGINT
 VOLUME ["/var/lib/arti"]
-HEALTHCHECK --interval=2m --timeout=30s --start-period=2m --start-interval=15s --retries=2 \
+# The check fetches check.torproject.org through Tor. Every 15 s while
+# starting, so a new container reports healthy soon after bootstrap; then
+# every 15 minutes: often enough to notice a dead proxy, without an idle proxy
+# sending a request through Tor every two minutes. Three misses in a row mark
+# it unhealthy, so one bad exit or a short outage of the check service doesn't.
+HEALTHCHECK --interval=15m --timeout=30s --start-period=2m --start-interval=15s --retries=3 \
   CMD ["/usr/bin/healthcheck"]
 ENTRYPOINT ["/usr/bin/arti", "proxy", "-c", "/etc/arti/arti.toml", "-c", "/etc/arti/arti.d/"]
 

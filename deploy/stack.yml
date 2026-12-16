@@ -1,12 +1,20 @@
-# Portainer stack for torproxy (Raspberry Pi 5 or any arm64/amd64 Docker host).
+# Compose stack for torproxy (Raspberry Pi 5 or any arm64/amd64 Docker host).
+# Replace REPLACE_WITH_DIGEST below with a digest you verified
+# (scripts/verify-image.sh), then deploy it with whatever manages your stacks:
 #
-# Portainer: Stacks > Add stack > name "torproxy" > Web editor > paste this >
-# replace REPLACE_WITH_DIGEST below > Deploy the stack.
+#   Plain Docker Compose, Arcane, Dockge (a file on disk):
+#     save as /opt/stacks/torproxy/compose.yaml, put TORPROXY_LAN_IP=... in
+#     /opt/stacks/torproxy/.env if you publish on the LAN (see below), then
+#     `docker compose -p torproxy up -d` in that directory, or deploy the
+#     project from the manager. Keep the project name "torproxy" when moving
+#     from another manager, so the arti-data volume is reused.
+#   Portainer: Stacks > Add stack > name "torproxy" > Web editor > paste.
 #
-# Update: deploy/pi-updater/ does this daily (verify the new digest, redeploy
-# through the Portainer API, roll back if unhealthy). By hand: verify the new
-# digest (scripts/verify-image.sh), replace it here in the stack's Editor tab,
-# then Update the stack. Keep the previous digest for rollback.
+# Updates: deploy/pi-updater/ does this daily (verify the new digest, refuse
+# anything older than what runs, redeploy, roll back if unhealthy). By hand:
+# verify the new digest, replace it here, redeploy. Never switch the image to
+# a tag such as :latest so a manager can "auto-update" it: nothing would
+# check a signature, and a tag can be moved.
 services:
   torproxy:
     # The multi-platform index digest you verified, including the "sha256:"
@@ -35,9 +43,11 @@ services:
       - "127.0.0.1:9050:9050"
       # LAN clients: install deploy/lan-firewall/ FIRST (Arti has no client
       # allow-list and Docker's published ports bypass ufw), then set
-      # TORPROXY_LAN_IP in this stack's environment variables to the host's
-      # LAN address and uncomment. Containers that join the "torproxy"
-      # network need no published port at all.
+      # TORPROXY_LAN_IP (the stack's .env file, or its environment variables
+      # in Portainer) to the host's LAN address and uncomment. Containers
+      # that join the "torproxy" network need no published port at all.
+      # Consider an SSH tunnel instead (docs/clients.md): the SOCKS leg
+      # between a workstation and this host is not encrypted.
       # - "${TORPROXY_LAN_IP:?set TORPROXY_LAN_IP to this host's LAN IPv4 address}:9050:9050"
     volumes:
       - arti-data:/var/lib/arti
@@ -69,3 +79,9 @@ networks:
     # Fixed name so other stacks can join it as an external network and reach
     # the proxy at socks5h://torproxy:9050.
     name: torproxy
+    # Optional: a fixed bridge interface name, so deploy/lan-firewall/ can
+    # stop containers on this network from reaching private addresses and the
+    # host (BRIDGE=br-torproxy there). Changing it recreates the network:
+    # stop the stacks that join it first.
+    # driver_opts:
+    #   com.docker.network.bridge.name: br-torproxy

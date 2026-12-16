@@ -1,19 +1,33 @@
-# Reproducibility check: build the same commit twice, on two runners, from the
-# same verified base digests, and compare the results.
+# Reproducibility check: rebuild the published image from its recorded inputs
+# and compare.
 #
-# Both builds use SOURCE_DATE_EPOCH (the commit time) with rewrite-timestamp,
-# so file times and the image creation time don't differ between builds. The
-# job summary reports whether the Arti and healthcheck binaries are
-# bit-for-bit identical, and whether the whole image is (layer and manifest
-# digests). Identical binaries mean anyone can rebuild Arti from the pinned
-# sources and check that the published binary matches. The image can still
-# differ if Wolfi publishes a new sqlite-libs between the two builds.
+# For each platform of the image currently tagged `latest`, this reads the
+# labels the build recorded in it (the commit, the four base-image digests,
+# the creation time), checks out that commit, rebuilds with exactly those
+# inputs on a fresh runner, and compares the result with what is published:
+#   - /usr/bin/arti and /usr/bin/healthcheck must be bit-for-bit identical,
+#     or the job fails;
+#   - the job summary also says whether the whole image (the manifest digest)
+#     came out identical. It can differ when Wolfi has published a new
+#     sqlite-libs since the image was built, because that package is installed
+#     at build time.
+# Identical binaries mean the published Arti is what the pinned sources and
+# toolchain produce: a build that was tampered with on the way to the
+# registry would not match.
+#
+# govulncheck is switched off for the rebuild: it is a gate, not an input, and
+# advisories published since the release would otherwise stop the comparison.
 name: reproducibility
 
 on:
   schedule:
-    - cron: "17 7 1 * *" # monthly
+    - cron: "17 7 1,15 * *" # twice a month
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Published tag to rebuild (default variant only)
+        default: latest
+        required: false
 
 permissions: {}
 
@@ -21,117 +35,97 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+env:
+  BUILDKIT_IMAGE: mirror.gcr.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
 jobs:
-  bases:
-    name: Resolve and verify base images
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions: {}
-    outputs:
-      build-args: ${{ steps.resolve.outputs.build-args }}
-      epoch: ${{ steps.resolve.outputs.epoch }}
-    steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        with:
-          cosign-release: v3.1.4
-
-      - name: Resolve and verify
-        id: resolve
-        run: |
-          ci/resolve-bases.sh > bases.txt
-          {
-            echo "build-args<<BASES_EOF"
-            cat bases.txt
-            echo "BASES_EOF"
-            echo "epoch=$(git log -1 --format=%ct)"
-          } >> "$GITHUB_OUTPUT"
-
-  build:
-    name: Build ${{ matrix.copy }}
-    needs: bases
-    runs-on: ubuntu-24.04
+  rebuild:
+    name: Rebuild and compare ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
     permissions:
       contents: read # checkout
-    strategy:
-      matrix:
-        copy: [a, b]
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            cgr.dev:443
+            *.r2.cloudflarestorage.com:443
+            apk.cgr.dev:443
+            index.crates.io:443
+            static.crates.io:443
+            proxy.golang.org:443
+            sum.golang.org:443
+            storage.googleapis.com:443
+            mirror.gcr.io:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Everything read from the published image is checked against a strict
+      # pattern before it is used as a ref or a build argument.
+      - name: Read the published image's recorded inputs
+        id: pub
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ inputs.tag || 'latest' }}
+          ARCH: ${{ matrix.arch }}
+        run: ci/repro-published.sh inputs "${IMAGE,,}" "$TAG" "$ARCH"
 
-      - name: Build (no cache, OCI layout)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.pub.outputs.revision != ''
+        with:
+          ref: ${{ steps.pub.outputs.revision }}
+          path: src
+          persist-credentials: false
+
+      - name: Source date of the published commit
+        id: src
+        if: steps.pub.outputs.revision != ''
+        run: echo "epoch=$(git -C src log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.pub.outputs.revision != ''
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Rebuild from the recorded inputs (no cache)
+        if: steps.pub.outputs.revision != ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
-          SOURCE_DATE_EPOCH: ${{ needs.bases.outputs.epoch }}
+          SOURCE_DATE_EPOCH: ${{ steps.src.outputs.epoch }}
         with:
-          context: .
-          platforms: linux/amd64
-          pull: true
+          context: src
+          platforms: linux/${{ matrix.arch }}
           no-cache: true
           provenance: false
           sbom: false
           build-args: |
             WITH_BRIDGES=0
-            ${{ needs.bases.outputs.build-args }}
-          outputs: type=oci,dest=image.tar,rewrite-timestamp=true
+            GOVULNCHECK=0
+            ${{ steps.pub.outputs.build-args }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.pub.outputs.revision }}
+            org.opencontainers.image.created=${{ steps.pub.outputs.created }}
+          outputs: type=oci,dest=rebuild.tar,rewrite-timestamp=true
 
-      - name: Fingerprint
-        run: ci/repro-fingerprint.sh image.tar > fingerprint.txt && cat fingerprint.txt
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fingerprint-${{ matrix.copy }}
-          path: fingerprint.txt
-          retention-days: 30
-
-  compare:
-    name: Compare
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: audit
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: fingerprint-*
-
-      - name: Compare the two builds
-        run: |
-          {
-            echo "## Reproducibility (default variant, linux/amd64)"
-            echo
-            echo '| Item | Build a | Build b | |'
-            echo '|---|---|---|---|'
-            join -t ' ' fingerprint-a/fingerprint.txt fingerprint-b/fingerprint.txt | while read -r item a b; do
-              if [ "$a" = "$b" ]; then mark=identical; else mark="**differs**"; fi
-              echo "| $item | \`${a:0:19}\` | \`${b:0:19}\` | $mark |"
-            done
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          # Binaries must match; the image may differ only if a package changed between builds.
-          for item in /usr/bin/arti /usr/bin/healthcheck; do
-            a=$(sed -n "s#^$item ##p" fingerprint-a/fingerprint.txt)
-            b=$(sed -n "s#^$item ##p" fingerprint-b/fingerprint.txt)
-            if [ -z "$a" ] || [ "$a" != "$b" ]; then
-              echo "::error::$item is not reproducible"; exit 1
-            fi
-          done
+      - name: Compare with the published image
+        if: steps.pub.outputs.revision != ''
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.pub.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: ci/repro-published.sh compare "${IMAGE,,}" "$DIGEST" rebuild.tar "$ARCH"

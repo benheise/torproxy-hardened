@@ -11,7 +11,16 @@
 # Chainguard's release workflow. Without this, a swapped or poisoned upstream
 # tag would flow into an image that this repository then signs and attests.
 #
-# Env: COSIGN (default: cosign), CHAINGUARD_IDENTITY (default below).
+# A valid signature alone only proves "some Chainguard image, signed at some
+# time", so two more things are checked:
+#   - the signature names the repository we asked for (its docker-reference
+#     claim), so one Chainguard image can't be served in place of another;
+#   - the image is recent: a registry that keeps serving an old, validly
+#     signed :latest would otherwise freeze the build on stale packages.
+#     Older than BASE_WARN_DAYS (14) warns; older than BASE_MAX_DAYS (60) fails.
+#
+# Env: COSIGN (default: cosign), CHAINGUARD_IDENTITY (default below),
+#      BASE_WARN_DAYS, BASE_MAX_DAYS.
 # Needs: docker (buildx), cosign 3.x, jq.
 set -euo pipefail
 
@@ -21,6 +30,11 @@ cosign=${COSIGN:-cosign}
 identity=${CHAINGUARD_IDENTITY:-https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main}
 issuer=https://token.actions.githubusercontent.com
 
+warn_days=${BASE_WARN_DAYS:-14}
+max_days=${BASE_MAX_DAYS:-60}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
 die() { echo "resolve-bases.sh: $*" >&2; exit 1; }
 
 args=()
@@ -29,14 +43,36 @@ for name in RUST_IMAGE GO_IMAGE WOLFI_BASE RUNTIME_BASE; do
   [[ -n "$ref" ]] || die "no ARG $name default in the Dockerfile"
   [[ "$ref" == cgr.dev/chainguard/* ]] || die "$name=$ref is not a cgr.dev/chainguard image"
   digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r '.digest')
-  [[ "$digest" == sha256:* ]] || die "could not resolve $ref"
-  pinned="${ref%:*}@$digest"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "could not resolve $ref"
+  repo=${ref%:*}
+  pinned="$repo@$digest"
   if ! out=$("$cosign" verify --certificate-identity "$identity" \
-      --certificate-oidc-issuer "$issuer" "$pinned" 2>&1); then
-    echo "$out" >&2
+      --certificate-oidc-issuer "$issuer" "$pinned" 2>"$tmp/err"); then
+    cat "$tmp/err" >&2
     die "signature verification failed for $pinned"
   fi
-  echo "resolve-bases.sh: $ref -> $pinned (signature verified: $identity)" >&2
+  # At least one verified signature must be for this repository and digest.
+  # Chainguard writes the claim as the bare repository, or (newer signatures)
+  # as repository@digest; a tag may also appear. Anything else is another
+  # repository.
+  if ! jq -e --arg repo "$repo" --arg digest "$digest" 'any(.[];
+        (.critical.identity."docker-reference" // "") as $r
+        | .critical.image."docker-manifest-digest" == $digest
+        and ($r == $repo or $r == "\($repo)@\($digest)"
+             or (($r | startswith("\($repo):"))
+                 and ($r[($repo | length) + 1:] | test("^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}(@" + $digest + ")?$")))))' <<<"$out" >/dev/null; then
+    die "$pinned is signed by Chainguard, but not as $repo (claims: $(jq -c '[.[].critical.identity."docker-reference"] | unique' <<<"$out"))"
+  fi
+  created=$(docker buildx imagetools inspect "$pinned" --format '{{json .Image}}' \
+    | jq -r '[.. | objects | .created? // empty] | max // empty')
+  [[ -n "$created" ]] || die "no creation time for $pinned"
+  age=$(( ($(date -u +%s) - $(date -u -d "$created" +%s)) / 86400 ))
+  if (( age > max_days )); then
+    die "$pinned was built $age days ago (limit $max_days): the registry may be serving a stale $ref"
+  elif (( age > warn_days )); then
+    echo "::warning::$ref is $age days old (built $created)"
+  fi
+  echo "resolve-bases.sh: $ref -> $pinned (signed by Chainguard as $repo; built ${created%%T*}, $age days ago)" >&2
   args+=("$name=$pinned")
 done
 

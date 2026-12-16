@@ -72,13 +72,18 @@ func evaluate(target string, status int, body []byte) (bool, string) {
 		return true, fmt.Sprintf("healthy: %s returned HTTP %d", target, status)
 	}
 	var r struct {
-		IsTor bool   `json:"IsTor"`
-		IP    string `json:"IP"`
+		IsTor bool `json:"IsTor"`
 	}
-	if err := json.Unmarshal(body, &r); err != nil || !r.IsTor {
-		return false, "unhealthy: traffic is not exiting via Tor (" + strings.TrimSpace(string(body)) + ")"
+	// The messages leave out the exit address the service reports: Docker
+	// keeps health-check output in the container's state, and a list of
+	// recent exits has no business there.
+	if err := json.Unmarshal(body, &r); err != nil {
+		return false, "unhealthy: unexpected response from the Tor check service"
 	}
-	return true, "healthy: exiting via Tor (" + r.IP + ")"
+	if !r.IsTor {
+		return false, "unhealthy: traffic is not exiting via Tor"
+	}
+	return true, "healthy: exiting via Tor"
 }
 
 func envOr(k, def string) string {

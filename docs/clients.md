@@ -33,6 +33,8 @@ It always runs two built-in tests first:
 - `curl --socks5-hostname`, which must not leak;
 - `curl --socks5`, which must leak. This is a positive control: it proves the machine really resolves through Pi-hole and the check can see a leak. If the control doesn't leak, the result is inconclusive and the script exits 2.
 
+What it can and can't show: the only signal is Pi-hole's query log. A leak that doesn't go through Pi-hole is invisible to it, and such a client is reported as clean: one that resolves over DNS-over-HTTPS, uses a hard-coded resolver, or goes out over IPv6 past Pi-hole. The positive control proves the machine's system resolver uses Pi-hole, not that the client under test does. For a client you don't trust to use the system resolver, also watch the wire while it runs (`sudo tcpdump -ni any 'port 53 or port 853'`) or check it on a machine whose only route out is the proxy.
+
 Then it runs each command you pass, with `{url}` and `{proxy}` filled in. The requests themselves are expected to fail; only the DNS query matters. An app password works for `PIHOLE_PASSWORD`.
 
 Tested in a sandbox against Pi-hole v6 and the default image:
@@ -58,6 +60,21 @@ ALL_PROXY=socks5h://personal:x@HOST:9050 some-tool
 ```
 
 In proxychains-ng, add the username and password to the `socks5` line (`socks5 HOST 9050 eng-acme x`). Firefox's manual proxy settings can't send a SOCKS username, so all Firefox traffic from one machine shares circuits. If you need per-site separation in a browser, use Tor Browser, which isolates circuits by site on its own.
+
+## From another machine: prefer a tunnel to an open LAN port
+
+The SOCKS protocol has no encryption and, with Arti, no authentication. If the proxy is published on the host's LAN address:
+
+- Anything that can watch the LAN between your workstation and the host sees every target hostname and any plaintext you send, before it ever reaches Tor.
+- The only access control is the source-address allow-list in `deploy/lan-firewall/`. A device that takes an allowed workstation's address (while it is off, or by ARP spoofing) is allowed.
+
+For a handful of workstations, leave the port on loopback and tunnel to it:
+
+```sh
+ssh -N -L 9050:127.0.0.1:9050 user@pi        # then use socks5h://127.0.0.1:9050 on the workstation
+```
+
+SSH authenticates the workstation and encrypts the leg, and nothing is published on the LAN. WireGuard to the host does the same for several ports at once. One side effect: every tunnelled workstation reaches the container from the same address as the host's own tools, so separate them with SOCKS usernames (above).
 
 ## Exits can read plaintext
 

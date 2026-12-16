@@ -1,4 +1,7 @@
-# Weekly check for new Arti and lyrebird releases.
+# Weekly check for new Arti and lyrebird releases, and for lyrebird
+# dependencies that govulncheck reports a reachable, fixed vulnerability in
+# (the build fails on those, so the bridges variant stops shipping until the
+# dependency is bumped).
 #
 # Tor tracks Arti's security fixes as TROVE entries, which rarely get a CVE or
 # GHSA ID, so the vulnerability gate can't tell that Arti is outdated; only
@@ -29,7 +32,7 @@ concurrency:
 
 jobs:
   bump:
-    name: Check for new Arti and lyrebird releases
+    name: Check for new releases and needed dependency bumps
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -40,14 +43,30 @@ jobs:
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            index.crates.io:443
+            gitlab.torproject.org:443
+            pypi.org:443
+            cgr.dev:443
+            *.r2.cloudflarestorage.com:443
+            proxy.golang.org:443
+            sum.golang.org:443
+            storage.googleapis.com:443
+            vuln.go.dev:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # No token in this step: it runs a container and handles data from
+      # external services. bump-versions.sh validates every value it writes.
       - name: Check versions
         id: check
+        env:
+          DISCOVER: "1"
         run: |
           scripts/bump-versions.sh --apply | tee report.txt
           if git diff --quiet -- Dockerfile; then
@@ -56,10 +75,13 @@ jobs:
           fi
           arti=$(sed -n 's/^ARG ARTI_VERSION=//p' Dockerfile)
           lyre=$(sed -n 's/^ARG LYREBIRD_VERSION=//p' Dockerfile)
+          # The branch is named after the resulting Dockerfile, so the same
+          # bump is proposed once and a different one gets its own branch.
+          id=$(sha256sum Dockerfile | cut -c1-10)
           {
             echo "changed=true"
-            echo "branch=bump/arti-$arti-lyrebird-$lyre"
-            echo "title=build: Arti $arti, lyrebird $lyre"
+            echo "branch=bump/arti-$arti-lyrebird-$lyre-$id"
+            echo "title=build: Arti $arti, lyrebird $lyre, dependency pins ($id)"
           } >> "$GITHUB_OUTPUT"
           git diff -- Dockerfile
 
@@ -91,6 +113,7 @@ jobs:
             echo "Before merging:"
             echo "- Read the [Arti changelog](https://gitlab.torproject.org/tpo/core/arti/-/blob/main/CHANGELOG.md) for TROVE entries (security fixes) and breaking changes."
             echo "- If lyrebird changed, check whether its \`go.mod\` already includes the \`LYREBIRD_DEP_BUMPS\` versions and drop entries that are no longer needed."
+            echo "- If \`LYREBIRD_DEP_BUMPS\` changed, the build runs lyrebird's own tests and govulncheck against the new versions; a red build means the bump isn't safe to take as is."
             echo "- The build workflow runs on this branch (started by the bump workflow); its checks show on this PR."
           } > body.md
           if gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file body.md; then
@@ -105,3 +128,36 @@ jobs:
             gh issue create --title "$TITLE (pull request needed)" --body-file issue.md
           fi
           gh workflow run build.yml --ref "$BRANCH"
+
+      # Tool pins (scanners, linters, BuildKit) are digest-pinned by hand, so
+      # the script only reports them. Keep one issue open while any is behind.
+      - name: Report tool pins that are behind
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Tool pins are behind their latest releases"
+          if grep -q 'update available' report.txt; then
+            ci/alert.sh once "$title" "From the weekly version check (\`scripts/bump-versions.sh\`):
+
+          \`\`\`
+          $(sed -n '/^tool /,$p' report.txt | grep -v '^updated ')
+          \`\`\`
+
+          Each pin is a version and an image digest (in \`ci/scan.sh\` or the workflows); update both, then close this issue."
+          else
+            ci/alert.sh close "$title" "Resolved: every tool pin is current."
+          fi
+
+      # A check that can't run is as bad as a stale pin, and nobody watches a
+      # weekly job: say so.
+      - name: Report a failed check
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          ci/alert.sh open "Version-bump check is failing"
+          "The weekly version check failed: $RUN_URL. Until it passes, new Arti and lyrebird
+          releases and needed dependency bumps are not being proposed."
