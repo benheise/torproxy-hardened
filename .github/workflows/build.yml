@@ -502,9 +502,13 @@ jobs:
 
       - name: Push to a throwaway registry and pull it back
         env:
-          SKOPEO_DEST_ARGS: --dest-tls-verify=false
           OUT: digest
         run: |
+          # The registry is plain HTTP; say so in skopeo's configuration, not
+          # in the script, so the script runs here exactly as it does on main.
+          sudo mkdir -p /etc/containers/registries.conf.d
+          printf '[[registry]]\nlocation = "localhost:5000"\ninsecure = true\n' \
+            | sudo tee /etc/containers/registries.conf.d/rehearsal.conf >/dev/null
           docker run -d --name registry -p 127.0.0.1:5000:5000 "$REGISTRY_IMAGE"
           for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break; sleep 1; done
           ci/push.sh image/image-oci.tar localhost:5000/torproxy-rehearsal scan
