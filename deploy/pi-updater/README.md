@@ -10,7 +10,7 @@ CI signs and attests every image, but nothing that deploys containers (Docker Co
 4. It refuses a rollback and a variant swap:
    - A valid signature only proves the pipeline built an image at some point. Every image this repository has ever published still verifies, including ones with known vulnerabilities. So the new image's signed scan time must be later than the newest one this host has deployed (kept in `/var/lib/torproxy-updater`). A tag that was moved back is refused.
    - The image must be the variant the deployment follows (`default` for `latest`, `bridges` for `bridges`).
-5. With `MODE=update`, it rewrites the digest, redeploys, and waits for the new container to report `healthy`. If it doesn't within `HEALTH_TIMEOUT`, it redeploys the previous digest. With `MODE=notify`, it only reports that a verified update is available.
+5. With `MODE=update`, it rewrites the digest, redeploys, and waits for the new container to pass its healthcheck (it runs the check itself every few seconds, so it doesn't depend on when Docker next runs it). If it doesn't within `HEALTH_TIMEOUT`, it redeploys the previous digest. With `MODE=notify`, it only reports that a verified update is available.
 
 It also warns when the newest image deployed here is more than `STALE_DAYS` (21) old. The pipeline rebuilds weekly, so that means the pipeline has stopped publishing, or the registry keeps serving an old tag.
 
