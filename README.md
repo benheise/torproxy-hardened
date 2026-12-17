@@ -86,7 +86,7 @@ The file must be owned by root (or by UID 65532) and not writable by group or ot
 
 ### Healthcheck
 
-`/usr/bin/healthcheck` fetches `https://check.torproject.org/api/ip` through the local SOCKS5 port and requires `IsTor: true`. Override it with `HEALTHCHECK_URL` (any 2xx/3xx counts as healthy; `.onion` HTTPS skips certificate checks because the onion address authenticates the service) and `HEALTHCHECK_PROXY`. Docker runs it every 15 seconds while the container starts and every 15 minutes afterwards; three misses in a row mark the container unhealthy. Its output never includes the exit address. The check depends on check.torproject.org being reachable through Tor: an outage there can mark a working proxy unhealthy.
+`/usr/bin/healthcheck` fetches `https://check.torproject.org/api/ip` through the local SOCKS5 port and requires `IsTor: true`. Override it with `HEALTHCHECK_URL` (any 2xx/3xx counts as healthy; `.onion` HTTPS skips certificate checks because the onion address authenticates the service) and `HEALTHCHECK_PROXY`. Docker runs it every 15 seconds while the container starts (until the first success, for up to five minutes) and every 15 minutes afterwards; three misses in a row mark the container unhealthy. Docker Engine older than 25 ignores the fast start-up interval, so there the container shows `starting` for the first 15 minutes; `docker exec torproxy /usr/bin/healthcheck` gives an answer at any time. Its output never includes the exit address. The check depends on check.torproject.org being reachable through Tor: an outage there can mark a working proxy unhealthy.
 
 ### Stopping
 

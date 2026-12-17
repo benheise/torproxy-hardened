@@ -194,12 +194,15 @@ EXPOSE 9050/tcp
 # Arti shuts down cleanly on SIGINT; as PID 1 it does not act on SIGTERM.
 STOPSIGNAL SIGINT
 VOLUME ["/var/lib/arti"]
-# The check fetches check.torproject.org through Tor. Every 15 s while
-# starting, so a new container reports healthy soon after bootstrap; then
-# every 15 minutes: often enough to notice a dead proxy, without an idle proxy
-# sending a request through Tor every two minutes. Three misses in a row mark
-# it unhealthy, so one bad exit or a short outage of the check service doesn't.
-HEALTHCHECK --interval=15m --timeout=30s --start-period=2m --start-interval=15s --retries=3 \
+# The check fetches check.torproject.org through Tor. Every 15 s for up to
+# five minutes while starting (until the first success), so a new container
+# reports healthy soon after bootstrap, even a slow first one; then every 15
+# minutes: often enough to notice a dead proxy, without an idle proxy sending
+# a request through Tor every two minutes. Three misses in a row mark it
+# unhealthy, so one bad exit or a short outage of the check service doesn't.
+# Docker older than 25 ignores --start-interval: there the first verdict
+# arrives after 15 minutes.
+HEALTHCHECK --interval=15m --timeout=30s --start-period=5m --start-interval=15s --retries=3 \
   CMD ["/usr/bin/healthcheck"]
 ENTRYPOINT ["/usr/bin/arti", "proxy", "-c", "/etc/arti/arti.toml", "-c", "/etc/arti/arti.d/"]
 

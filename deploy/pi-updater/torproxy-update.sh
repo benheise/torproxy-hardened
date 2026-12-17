@@ -207,7 +207,11 @@ fi
 # 5. Update, wait for healthy, roll back if it isn't.
 deploy() { write_and_deploy "${file//"$IMAGE@$have"/"$IMAGE@$1"}"; }
 running_image() { docker inspect "$CONTAINER" --format '{{.Config.Image}}' 2>/dev/null || true; }
-healthy_within() { # SECONDS DIGEST: the container running DIGEST reports healthy
+healthy_within() { # SECONDS DIGEST: the container running DIGEST passes its healthcheck
+  # Runs the image's own check instead of waiting for Docker's verdict: the
+  # image checks every 15 s only while starting (and Docker older than 25
+  # ignores that setting), then every 15 minutes, so Docker's status can stay
+  # "starting" long after the proxy works.
   local deadline=$((SECONDS + $1)) status
   while (( SECONDS < deadline )); do
     if [[ "$(running_image)" != "$IMAGE@$2" ]]; then sleep 5; continue; fi   # still the old container
@@ -216,7 +220,8 @@ healthy_within() { # SECONDS DIGEST: the container running DIGEST reports health
       healthy) return 0 ;;
       unhealthy) return 1 ;;
     esac
-    sleep 15
+    if timeout 45 docker exec "$CONTAINER" /usr/bin/healthcheck >/dev/null 2>&1; then return 0; fi
+    sleep 10
   done
   return 1
 }
