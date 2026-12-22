@@ -31,10 +31,10 @@ ARG WITH_BRIDGES=0
 # release's Cargo.lock; crate checksums verified by cargo).
 ARG ARTI_VERSION=2.9.0
 ARG CARGO_AUDITABLE_VERSION=0.7.7
-# lyrebird (maintained successor of obfs4proxy): tag 0.10.1 = commit 0332f937,
+# lyrebird (maintained successor of obfs4proxy): tag 0.10.2 = commit 0b5d00a0,
 # fetched through the Go module proxy and verified against sum.golang.org.
-ARG LYREBIRD_VERSION=0.10.1
-ARG LYREBIRD_MODULE_VERSION=v0.0.0-20261201155143-0332f937b740
+ARG LYREBIRD_VERSION=0.10.2
+ARG LYREBIRD_MODULE_VERSION=v0.0.0-20261217175654-0b5d00a0abb2
 # Dependencies bumped past lyrebird's own pins, at build time. pion/dtls/v3
 # (via snowflake): lyrebird 0.10.1 pins v3.1.13, but GHSA-hhpj-h56m-9f2p
 # (critical) and GHSA-cqhp-ggp7-58qj (high) are fixed only in v3.1.14. They
