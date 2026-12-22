@@ -7,13 +7,35 @@ ConditionPathExists=/etc/torproxy-updater.env
 
 [Service]
 Type=oneshot
-EnvironmentFile=/etc/torproxy-updater.env
+# The script reads /etc/torproxy-updater.env itself.
 ExecStart=/usr/local/sbin/torproxy-update.sh
 # docker and cosign keep caches under $HOME (buildx state, Sigstore TUF root).
 StateDirectory=torproxy-updater
 Environment=HOME=/var/lib/torproxy-updater
-NoNewPrivileges=yes
-PrivateTmp=yes
+# Long enough for an update and a rollback, each with HEALTH_TIMEOUT.
+TimeoutStartSec=45min
+
+# The script needs the Docker socket, the network, its state directory and the
+# folder of the compose file (install.sh adds a drop-in when that folder is not
+# under /opt/stacks). Access to the Docker socket is still root on this host:
+# the sandbox limits mistakes, not a compromised updater.
+ProtectSystem=strict
+ReadWritePaths=-/opt/stacks
 ProtectHome=yes
-ProtectSystem=full
-TimeoutStartSec=20min
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+# A manager such as Arcane may own the compose file: write it and keep its owner.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
