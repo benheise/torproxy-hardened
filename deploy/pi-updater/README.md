@@ -2,21 +2,52 @@
 
 CI signs and attests every image, but nothing that deploys containers (Docker Compose, Arcane, Portainer) checks a signature, and the stack pins a digest that you copy by hand. Without something that verifies on the host, the signatures protect nothing at the point of deployment, and weekly rebuilds don't reach the box that runs the proxy.
 
-`torproxy-update.sh` runs once a day from a systemd timer:
+## Quick start (Raspberry Pi OS / Debian / Ubuntu, 64-bit)
+
+```sh
+git clone https://github.com/benheise/torproxy-hardened.git
+cd torproxy-hardened
+sudo bash deploy/pi-updater/install.sh
+```
+
+The installer finds the running torproxy and asks before it changes it. A compose file on this host stays where it is. With `MODE=update`, an update that is due is installed only after you confirm it. A stack in Portainer's database is moved to `/opt/stacks/torproxy/compose.yaml` under the same project name, so Tor's guards are kept. With no torproxy running, it installs one. It then installs cosign (pinned by hash) if needed, runs the updater once and enables the timer. A new or moved stack starts on the newest verified image right away; the waiting time below applies to later updates. `--help` lists the options, for example `--soak-hours`, `--update-time`, `--notify URL` and `--mode notify`.
+
+| To | Run |
+|---|---|
+| Check for an update without installing it | `sudo torproxy-update.sh --dry-run` |
+| Update now, if one is due | `sudo torproxy-update.sh` |
+| Install an urgent fix without waiting | `sudo MIN_RELEASE_AGE_HOURS=0 torproxy-update.sh` |
+| Test that the proxy reaches Tor | `sudo torproxy-update.sh --check` |
+| See the next run | `systemctl list-timers torproxy-update.timer` |
+| Run it the way the timer does | `sudo systemctl start torproxy-update.service` |
+| See results | `journalctl -u torproxy-update.service -n 50` |
+| Change settings | `sudoedit /etc/torproxy-updater.env` |
+| Try a failed image again | `sudo rm /var/lib/torproxy-updater/skip-torproxy` |
+| Update the installed scripts | `git pull && sudo bash deploy/pi-updater/install.sh` |
+| Turn automatic updates off | `sudo systemctl disable --now torproxy-update.timer` |
+
+## What a run does
+
+`torproxy-update.sh` runs once a day from a systemd timer, at about 05:15 so that it doesn't overlap pihole-hardened's update on the same host:
 
 1. It resolves `ghcr.io/benheise/torproxy-hardened:latest` (or `:bridges`) to its index digest.
 2. It reads the digest the deployment pins. If they match, it stops.
 3. It runs `scripts/verify-image.sh` on the new digest. That checks the cosign signature, the SBOM and vulnerability attestations, and the GitHub build provenance, all made by this repository's `build.yml` on `main`. If anything fails, it stops and reports; the deployment is not touched.
 4. It refuses a rollback and a variant swap:
-   - A valid signature only proves the pipeline built an image at some point. Every image this repository has ever published still verifies, including ones with known vulnerabilities. So the new image's signed scan time must be later than the newest one this host has deployed (kept in `/var/lib/torproxy-updater`). A tag that was moved back is refused.
+   - A valid signature only proves the pipeline built an image at some point. Every image this repository has ever published still verifies, including ones with known vulnerabilities. So the new image's signed scan time must be later than the newest one this host has deployed (kept in `/var/lib/torproxy-updater`). A tag that was moved back is refused. When the running image has no scan time that verifies, the new image must be at most 21 days old instead.
    - The image must be the variant the deployment follows (`default` for `latest`, `bridges` for `bridges`).
-5. With `MODE=update`, it rewrites the digest, redeploys, and waits for the new container to pass its healthcheck (it runs the check itself every few seconds, so it doesn't depend on when Docker next runs it). If it doesn't within `HEALTH_TIMEOUT`, it redeploys the previous digest. With `MODE=notify`, it only reports that a verified update is available.
+5. It waits until the image is `MIN_RELEASE_AGE_HOURS` (48) old, by its signed scan time. That leaves time to notice an unexpected or bad build.
+6. With `MODE=update`, it checks that the running proxy reaches Tor. If it doesn't, a new image couldn't be judged, so the run stops and reports (`FORCE=1` updates anyway). It pulls the image, rewrites the digest, redeploys, and waits for the new container to pass its healthcheck (it runs the check itself every few seconds, so it doesn't depend on when Docker next runs it). If it doesn't within `HEALTH_TIMEOUT`, it redeploys the previous digest. If the previous image then works, the failed one is not tried again on this host; if that fails too, Tor or the network is down and the update is retried the next day. With `MODE=notify`, it only reports that a verified update is available.
+
+A run cut short after the switch (power loss, reboot) is finished by the next one: it checks the new image then, and rolls back if it fails. The image before the current one stays on the host for a rollback by hand; the one before that is removed.
+
+It reports a failure when the container runs something other than the pinned digest, or when the newest image is running but the proxy does not reach Tor.
 
 It also warns when the newest image deployed here is more than `STALE_DAYS` (21) old. The pipeline rebuilds weekly, so that means the pipeline has stopped publishing, or the registry keeps serving an old tag.
 
 ## What it trusts
 
-The updater trusts whatever `build.yml` on `main` signs. Until the repository has a ruleset on `main` and a required reviewer on the `release` environment (see the main README), a push to `main` becomes a signed `latest` with no human step, and `MODE=update` installs it within a day. Use `MODE=notify` until both are switched on; the build workflow keeps an issue open while they are off.
+The updater trusts whatever `build.yml` on `main` signs. Until the repository has a ruleset on `main` and a required reviewer on the `release` environment (see the main README), a push to `main` becomes a signed `latest` with no human step, and `MODE=update` installs it once it is `MIN_RELEASE_AGE_HOURS` old. That delay is time to notice, not a check. Use `MODE=notify` until both are switched on; the build workflow keeps an issue open while they are off.
 
 ## Backends
 
@@ -29,16 +60,15 @@ The deployment must reference the image by digest exactly once (`ghcr.io/benheis
 
 A manager that keeps its own copy of the compose file (Arcane's project view, for example) sees the new digest the next time it reads the file. Don't let the manager auto-update the image as well: two updaters would fight, and only this one verifies.
 
-## Install (Raspberry Pi OS / Debian / Ubuntu)
+## Install by hand
 
-You need cosign 3.x, jq and curl. Docker's buildx and compose plugins ship with Docker 29. `gh` is not needed.
+For the `portainer` backend, or to see each step. You need cosign 3.x, jq and curl. Docker's buildx and compose plugins ship with Docker 29. `gh` is not needed.
 
 ```sh
-# cosign (arm64 shown; use cosign-linux-amd64 on x86), checked against the release's checksum file
+# cosign (arm64 shown; use cosign-linux-amd64 on x86). install.sh pins the hashes.
 v=v3.1.6
 curl -fsSLO "https://github.com/sigstore/cosign/releases/download/$v/cosign-linux-arm64"
-curl -fsSLO "https://github.com/sigstore/cosign/releases/download/$v/cosign_checksums.txt"
-grep ' cosign-linux-arm64$' cosign_checksums.txt | sha256sum -c -
+echo "bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334  cosign-linux-arm64" | sha256sum -c -
 sudo install -m 0755 cosign-linux-arm64 /usr/local/bin/cosign
 sudo apt-get install -y jq curl
 
@@ -49,25 +79,23 @@ sudo install -m 0755 deploy/pi-updater/torproxy-update.sh /usr/local/sbin/
 sudo install -m 0644 deploy/pi-updater/torproxy-update.service deploy/pi-updater/torproxy-update.timer /etc/systemd/system/
 sudo install -m 0600 deploy/pi-updater/torproxy-updater.env.example /etc/torproxy-updater.env
 sudoedit /etc/torproxy-updater.env      # BACKEND, COMPOSE_FILE, MODE, NOTIFY_URL
-```
 
-Set `NOTIFY_URL` (an ntfy topic, for example). Without it, results only reach the journal, and a refused rollback or a failed update is exactly the kind of message that should reach you.
-
-Try it once by hand before enabling the timer. `--dry-run` verifies but never changes the deployment:
-
-```sh
-sudo bash -c 'set -a; . /etc/torproxy-updater.env; set +a; /usr/local/sbin/torproxy-update.sh --dry-run'
+sudo torproxy-update.sh --dry-run
 sudo systemctl daemon-reload
 sudo systemctl enable --now torproxy-update.timer
-systemctl list-timers torproxy-update.timer
-journalctl -u torproxy-update.service     # results of each run
 ```
 
-Re-copy `verify-image.sh` and `torproxy-update.sh` when they change in the repository; the installed copies don't update themselves.
+The service may write only under `/opt/stacks`. For a compose file elsewhere, run `sudo systemctl edit torproxy-update.service` and add its folder under `[Service]`, as `ReadWritePaths=/that/folder` (install.sh does this).
 
-A deliberate rollback: put the older digest in the compose file yourself and redeploy, or run the updater once with `ALLOW_ROLLBACK=1`.
+Set `NOTIFY_URL` (an ntfy topic, for example). Without it, results only reach the journal, and a refused rollback or a failed update is exactly the kind of message that should reach you. `PING_URL` (healthchecks.io, for example) also covers the case where the updater stops running at all.
+
+The installed copies of the scripts don't update themselves. Run the installer again after a `git pull`.
+
+A deliberate rollback: put the older digest in the compose file yourself and redeploy. The updater then leaves the newer image alone and installs the next one after it (or, to go back to that image early, `sudo ALLOW_ROLLBACK=1 torproxy-update.sh`). `ALLOW_ROLLBACK=1` also accepts a published tag that was moved back on purpose.
 
 ## Moving from Portainer to a compose file
+
+`install.sh` does this for the default stack. It refuses a stack with other containers in it or with bridges, and stops when the container has settings (environment, networks, ports, mounts) that `deploy/stack.yml` lacks. Move such a stack by hand:
 
 1. Copy the stack's compose text to `/opt/stacks/torproxy/compose.yaml`, and its environment variables to `/opt/stacks/torproxy/.env` (mode 600).
 2. Stop the stack in Portainer without removing its volumes, then `docker compose -p torproxy up -d` in that directory (or deploy the project from the new manager). The same project name reuses the `arti-data` volume, so the proxy keeps its guards.
@@ -75,12 +103,13 @@ A deliberate rollback: put the older digest in the compose file yourself and red
 
 ## Tested
 
-In a sandbox, against the real published images and their signatures (Docker 29.10):
+`ci/test-updater.sh` runs in CI. It covers updates, every refusal (signature, rollback, variant, age), rollbacks, a Tor outage during an update, runs killed halfway and a damaged compose file, against a stand-in for Docker.
 
-- **compose backend:** dry run; update from an older digest (file rewritten in place with owner and mode kept, container healthy, state recorded); "up to date" on the next run; a container that never becomes healthy is rolled back and the file restored.
-- **Rollback refused:** with the followed tag pointing at an older, validly signed image, the run exits 1 and the file is unchanged. `ALLOW_ROLLBACK=1` accepts it.
-- **Variant swap refused:** `latest` pointing at the bridges image exits 1.
-- **Staleness warning**, and an unreachable Portainer, are both reported.
-- **portainer backend:** update and "up to date" against Portainer CE 2.45.4.
+In a sandbox (Docker 29.10, amd64), with the real published images and their signatures, and the Tor check simulated because the sandbox can't reach Tor:
 
-Not tested: the systemd units under systemd (checked with `systemd-analyze verify` only), an Arcane-managed project on a real Pi, and a notification endpoint.
+- **install.sh:** a new stack; a second run; a stack moved from a compose file that isn't on the host (as with Portainer), with its volume kept and a wildcard port narrowed to the LAN address; a plain `docker run` container replaced; and, for each of these, a new container that never works, with the old one put back.
+- **updater, compose backend:** an update from an older digest to `latest`, with a compose file owned by another user and only the service's capabilities.
+
+Before these changes, the `portainer` backend was tested against Portainer CE 2.45.4; it was not run again.
+
+Not tested: the systemd units under systemd (checked with `systemd-analyze verify` only), a real Pi, an Arcane-managed project, and a notification endpoint.

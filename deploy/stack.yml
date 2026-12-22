@@ -10,7 +10,8 @@
 #     from another manager, so the arti-data volume is reused.
 #   Portainer: Stacks > Add stack > name "torproxy" > Web editor > paste.
 #
-# Updates: deploy/pi-updater/ does this daily (verify the new digest, refuse
+# Install and updates: deploy/pi-updater/install.sh sets all of this up. Its
+# updater does the following daily (verify the new digest, refuse
 # anything older than what runs, redeploy, roll back if unhealthy). By hand:
 # verify the new digest, replace it here, redeploy. Never switch the image to
 # a tag such as :latest so a manager can "auto-update" it: nothing would

@@ -161,6 +161,9 @@ jobs:
       - name: shellcheck
         run: shellcheck -S warning ci/*.sh scripts/*.sh deploy/*/*.sh
 
+      - name: Host updater tests
+        run: ci/test-updater.sh
+
       - name: Healthcheck vet and tests
         run: >-
           docker run --rm -v "$PWD/healthcheck:/src" -w /src --entrypoint /bin/sh "$GO_IMAGE"
