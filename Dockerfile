@@ -30,24 +30,22 @@ ARG WITH_BRIDGES=0
 # Arti from crates.io, built with --locked (dependency tree pinned by the
 # release's Cargo.lock; crate checksums verified by cargo).
 ARG ARTI_VERSION=2.9.0
-ARG CARGO_AUDITABLE_VERSION=0.7.7
-# lyrebird (maintained successor of obfs4proxy): tag 0.10.1 = commit 0332f937,
+ARG CARGO_AUDITABLE_VERSION=0.7.8
+# lyrebird (maintained successor of obfs4proxy): tag 0.10.2 = commit 0b5d00a0,
 # fetched through the Go module proxy and verified against sum.golang.org.
-ARG LYREBIRD_VERSION=0.10.1
-ARG LYREBIRD_MODULE_VERSION=v0.0.0-20261201155143-0332f937b740
-# Dependencies bumped past lyrebird's own pins, at build time. pion/dtls/v3
-# (via snowflake): lyrebird 0.10.1 pins v3.1.13, but GHSA-hhpj-h56m-9f2p
-# (critical) and GHSA-cqhp-ggp7-58qj (high) are fixed only in v3.1.14. They
-# have no GO- IDs yet, so govulncheck can't see them; Trivy and Grype do.
-# golang.org/x/net: lyrebird 0.10.1 resolves v0.62.0, which govulncheck finds
-# reachable for GO-2026-7051 (IDNA CPU exhaustion; meek and snowflake), fixed
-# in v0.64.0. scripts/bump-versions.sh --apply raises each entry to its
-# module's latest release. Drop entries once upstream lyrebird includes them.
-ARG LYREBIRD_DEP_BUMPS="github.com/pion/dtls/v3@v3.1.16 golang.org/x/net@v0.65.0"
+ARG LYREBIRD_VERSION=0.10.2
+ARG LYREBIRD_MODULE_VERSION=v0.0.0-20261217175654-0b5d00a0abb2
+# Dependencies to raise past lyrebird's own pins, at build time: a
+# space-separated list of module@version, for a known vulnerability that
+# lyrebird has not picked up yet. Empty since lyrebird 0.10.2, whose go.mod has
+# the fixed pion/dtls/v3 v3.1.14 and golang.org/x/net v0.64.0.
+# scripts/bump-versions.sh --apply raises each entry to its module's latest
+# release. Drop entries once upstream lyrebird includes them.
+ARG LYREBIRD_DEP_BUMPS=""
 # Fail the build if govulncheck finds reachable vulnerabilities in the Go
 # binaries. Override only deliberately: --build-arg GOVULNCHECK=0
 ARG GOVULNCHECK=1
-ARG GOVULNCHECK_VERSION=v1.10.0
+ARG GOVULNCHECK_VERSION=v1.11.0
 
 # ------------------------------------------------------------------------------
 # SQLite for Arti's state and directory cache, from Wolfi, linked dynamically.
@@ -118,7 +116,7 @@ RUN --mount=type=secret,id=ca,required=false \
  && src="$(go mod download -json "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird@${LYREBIRD_MODULE_VERSION}" \
       | sed -n 's/.*"Dir": "\(.*\)".*/\1/p')" \
  && mkdir -p /src && cp -r "$src" /src/lyrebird && chmod -R u+w /src/lyrebird && cd /src/lyrebird \
- && go get ${LYREBIRD_DEP_BUMPS} && go mod tidy \
+ && if [ -n "${LYREBIRD_DEP_BUMPS}" ]; then go get ${LYREBIRD_DEP_BUMPS} && go mod tidy; fi \
  && go vet ./... && go test ./... \
  && go build -ldflags="-s -w -buildid= -X main.lyrebirdVersion=${LYREBIRD_VERSION}" -o /out/lyrebird ./cmd/lyrebird \
  && if [ "${GOVULNCHECK}" = 1 ]; then /tools/govulncheck ./...; else echo "WARNING: govulncheck gate disabled"; fi

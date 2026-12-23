@@ -59,7 +59,7 @@ concurrency:
 
 env:
   PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
-  HADOLINT_IMAGE: ghcr.io/hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+  HADOLINT_IMAGE: ghcr.io/hadolint/hadolint:v2.17.0@sha256:fcfb13bca1f605f3eb57d6afe57feb3451d1d4cbdfee1d3bdeeb3e7275b0f569
   # BuildKit, pinned: it builds every image. From Google's Docker Hub mirror,
   # because Docker Hub's blob CDN hosts vary by region and an egress
   # allow-list can't follow them.
@@ -67,7 +67,7 @@ env:
   # Throwaway registry for the pull-request push rehearsal.
   REGISTRY_IMAGE: ghcr.io/distribution/distribution:3.1.4@sha256:94008c394651b45f139c049c66cb4cdeb419b58bbc209af22d89165896a3813f
   ACTIONLINT_VERSION: v1.7.12
-  ZIZMOR_VERSION: 1.32.0
+  ZIZMOR_VERSION: 1.33.1
 
 jobs:
   # Resolve each Chainguard :latest base to one digest for the whole run, and
