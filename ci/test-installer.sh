@@ -165,7 +165,7 @@ start() { # NAME: an empty host, B is published. False if the case is not wanted
   name=$1
   [[ "$name" =~ $only ]] || return 1
   remove_all >/dev/null 2>&1 || true
-  rm -rf "$root" "$top/stacks" "$top/other" "$top/firewall-is-active" "$top/systemctl" "$top/curl" "$top/at" "$top/unsigned" \
+  rm -rf "$root" "$top/stacks" "$top/other" "$top/firewall-is-active" "$top/systemctl" "$top/curl" "$top/at" "$top/unsigned" "$top"/tmp.* \
     && mkdir -p "$root"/{sbin,units,state} "$top/other" && echo 3 > "$top/cosign-version" && publish b \
     || { echo "test-installer.sh: could not prepare the case \"$name\"" >&2; exit 1; }
 }
