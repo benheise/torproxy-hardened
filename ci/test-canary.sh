@@ -86,6 +86,9 @@ claim "the clients don't get the password" 0
 
 canary 'leaky {url}'
 claim "a leak, which Pi-hole lists late" 1 "LEAK  leaky {url}: Pi-hole saw 1 query(s)"
+for w in 0.5 5s; do WAIT=$w canary 'leaky {url}'; claim "WAIT=$w is no reason to call it clean" 2 "WAIT must be a whole number"; done
+PROXY=socks5h://user:pass@127.0.0.1:$proxy_port/ canary 'leaky {url}'
+claim "a proxy URL with a user and a slash" 1 "LEAK  leaky {url}"
 canary 'no-such-client {url}'
 claim "a client that is not installed is not clean" 2 "FAIL  could not run: no-such-client {url}" "no leak: no-such"
 canary 'no-such-client {url}' 'leaky {url}'

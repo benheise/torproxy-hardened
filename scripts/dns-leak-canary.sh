@@ -48,9 +48,10 @@ PROXY=${PROXY:-socks5h://127.0.0.1:9050}
 : "${PIHOLE_PASSWORD:?PIHOLE_PASSWORD is required}"
 CANARY_DOMAIN=${CANARY_DOMAIN:-example.com}
 WAIT=${WAIT:-15}
-hostport=${PROXY#*://}; hostport=${hostport##*@}
+hostport=${PROXY#*://}; hostport=${hostport##*@}; hostport=${hostport%%/*}
 
 inconclusive() { echo "dns-leak-canary: inconclusive: $*" >&2; exit 2; }
+[[ "$WAIT" =~ ^[0-9]{1,5}$ ]] || inconclusive "WAIT must be a whole number of seconds"
 
 copts=(-sS --max-time 20)
 [[ "${PIHOLE_INSECURE:-0}" == 1 ]] && copts+=(-k)
@@ -76,7 +77,7 @@ new_name() { echo "canary-$(openssl rand -hex 6).$CANARY_DOMAIN"; }
 # lists one that this host has just made, it lists every earlier one too.
 control="curl --socks5 (resolves locally)"
 catch_up() {
-  local name n end=$((SECONDS + WAIT))
+  local name n end=$((SECONDS + 10#$WAIT))
   name=$(new_name)
   curl -s --max-time 30 --socks5 "$hostport" "https://$name/" >/dev/null 2>&1 || true
   while true; do
