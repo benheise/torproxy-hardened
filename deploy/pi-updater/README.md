@@ -97,7 +97,7 @@ A deliberate rollback: put the older digest in the compose file yourself and red
 
 ## Moving from Portainer to a compose file
 
-`install.sh` does this for the default stack. It refuses a stack with other containers in it, one with bridges, and a container started with `--rm`. When the container has settings that `deploy/stack.yml` lacks (environment variables, networks, ports, mounts, a second LAN address), it lists them and goes on only if you agree to lose them. A Docker network `torproxy` that you made yourself is left as it is, and the new stack joins it (`external: true`). To move a stack by hand:
+`install.sh` does this for the default stack. It refuses a stack with other containers in it, one with bridges, and a container started with `--rm`. When the container has settings that `deploy/stack.yml` lacks (environment variables, networks, ports, mounts, a second LAN address), it lists them and goes on only if you agree to lose them. A Docker network `torproxy` that isn't the stack's own, or that has settings `deploy/stack.yml` lacks (a subnet, say), is left as it is, and the new stack joins it (`external: true`). If the old manager removes such a network together with the old stack, the installer's last lines have the command to make it again. To move a stack by hand:
 
 1. Copy the stack's compose text to `/opt/stacks/torproxy/compose.yaml`, and its environment variables to `/opt/stacks/torproxy/.env` (mode 600).
 2. Stop the stack in Portainer without removing its volumes, then `docker compose -p torproxy up -d` in that directory (or deploy the project from the new manager). The same project name reuses the `arti-data` volume, so the proxy keeps its guards.
@@ -109,7 +109,7 @@ In CI, on every change:
 
 - **`ci/test-verify-image.sh`:** an image that passes, and every way it can fail: unsigned, signed by another repository, a missing attestation, a registry that answers with something else.
 - **`ci/test-updater.sh`:** updates, every refusal (signature, rollback, variant, age), an image deployed by hand, rollbacks, a Tor outage during an update, runs killed halfway, a full disk and a damaged compose file, for both backends. Docker and Portainer's API are stand-ins.
-- **`ci/test-installer.sh`:** a new stack, one moved from a manager, a `docker run` container replaced, settings that would be lost, an image that never works or isn't signed, and an installer interrupted or killed halfway. Docker and the registry are real; the image and its signature are stand-ins. (By hand on Docker 28.0 with Compose 2.38 and on Docker 29.10 with Compose 5.8.)
+- **`ci/test-installer.sh`:** a new stack, one moved from a manager, a `docker run` container replaced, settings that would be lost, a network or volume with settings of its own, an image that never works or isn't signed, and an installer interrupted or killed halfway. Docker and the registry are real; the image and its signature are stand-ins. (By hand on Docker 28.0 with Compose 2.38 and on Docker 29.10 with Compose 5.8.)
 
 In a sandbox as well (Docker 29.10, amd64), with the published images and their signatures, and the Tor check simulated because the sandbox can't reach Tor: a new stack and a second run; an update from an older image, with a compose file owned by another user; a tag moved back, and the other variant, both refused; a `docker run` container put back when the new one doesn't work, and then replaced with its volume kept.
 

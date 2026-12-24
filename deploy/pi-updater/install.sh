@@ -216,7 +216,7 @@ old() { jq -r "$@" <<<"$old_json"; } # [OPTION...] FILTER, on the running contai
 label() { old --arg l "$1" '.[0].Config.Labels[$l] // empty'; }
 by_hand='Move it by hand: "Moving from Portainer to a compose file" in deploy/pi-updater/README.md.'
 PLAN=new FILE=$DIR/compose.yaml PROJECT=torproxy TAG=latest
-OLD_IMAGE="" OLD_REF="" OLD_PORTS="" WAS_LAN="" STATE_VOL="" STATE_DIR_HOST=""
+OLD_ID="" OLD_IMAGE="" OLD_REF="" OLD_PORTS="" WAS_LAN="" STATE_VOL="" STATE_DIR_HOST="" NETWORK=""
 # This host's address on the LAN: the one its default route uses.
 addr=$( (ip -4 route get 1.1.1.1 2>/dev/null || true) | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
 if [ "$(conf_get BACKEND)" = portainer ]; then
@@ -224,6 +224,7 @@ if [ "$(conf_get BACKEND)" = portainer ]; then
   PLAN=keep FILE=""
   ok "$CONF uses the Portainer backend; the stack is left as it is"
 elif [ -n "$old_json" ]; then
+  OLD_ID=$(old '.[0].Id')
   OLD_IMAGE=$(old '.[0].Image')
   OLD_REF=$(old '.[0].Config.Image')
   [ "$(label dev.torproxy.variant)" != bridges ] || TAG=bridges
@@ -411,16 +412,6 @@ if [ "$PLAN" != keep ]; then
   elif [ -n "$STATE_DIR_HOST" ]; then
     sed -i "s|- arti-data:/var/lib/arti\$|- $STATE_DIR_HOST:/var/lib/arti|" "$FILE"
   fi
-  # The network, when there is one: made by hand or by another stack, it is joined
-  # as it is. This stack's own keeps its fixed bridge name, which deploy/lan-firewall's
-  # BRIDGE rules match (and recreating it fails while other containers use it).
-  net=$(docker network inspect -f '{{index .Labels "com.docker.compose.project"}}/{{index .Options "com.docker.network.bridge.name"}}' torproxy 2>/dev/null) || net=$PROJECT/
-  bridge=${net#"$PROJECT"/}
-  if [ "$bridge" = "$net" ]; then
-    sed -i '/^networks:/,$ s|^    name: torproxy$|&\n    external: true|' "$FILE"
-  elif [ -n "$bridge" ]; then
-    sed -i "s|^    # driver_opts:\$|    driver_opts:|; s|^    #   com.docker.network.bridge.name: .*|      com.docker.network.bridge.name: $bridge|" "$FILE"
-  fi
   if [ "$LAN_IP" != none ]; then
     # shellcheck disable=SC2016  # the ${...} belongs to compose
     sed -i 's|^\( *\)# - "${TORPROXY_LAN_IP:|\1- "${TORPROXY_LAN_IP:|' "$FILE"
@@ -432,30 +423,59 @@ if [ "$PLAN" != keep ]; then
   sed -i -e '/^TORPROXY_LAN_IP=/d; /^COMPOSE_PROJECT_NAME=/d' -e '$a\' "$DIR/.env"
   echo "COMPOSE_PROJECT_NAME=$PROJECT" >>"$DIR/.env"
   [ "$LAN_IP" = none ] || echo "TORPROXY_LAN_IP=$LAN_IP" >>"$DIR/.env"
+  # A network that exists already. The stack's own is described in the file, so that
+  # "up" can make it again, with the bridge name that deploy/lan-firewall's BRIDGE
+  # rules match. Any other is joined as it is, and so is one that Compose would
+  # replace or refuse, for a subnet of its own, say.
+  if bridge=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' torproxy 2>/dev/null); then
+    cp "$FILE" "$TMP/own.yaml"
+    [ -z "$bridge" ] || sed -i "s|^    # driver_opts:\$|    driver_opts:|; s|^    #   com.docker.network.bridge.name: .*|      com.docker.network.bridge.name: $bridge|" "$TMP/own.yaml"
+    if [ "$PLAN" = move ] && would=$(docker compose -p "$PROJECT" --project-directory "$DIR" -f "$TMP/own.yaml" --dry-run up -d 2>&1 </dev/null) && ! grep -qi network <<<"$would"; then
+      cat "$TMP/own.yaml" >"$FILE"
+    else
+      sed -i '/^networks:/,$ s|^    name: torproxy$|&\n    external: true|' "$FILE"
+      # The old manager removes it with the old stack.
+      NETWORK=$(docker network inspect torproxy | jq -r '.[0] | ["docker network create", (.Options // {} | to_entries[] | "-o \(.key)=\(.value)"),
+        (.IPAM.Config // [] | .[] | "--subnet \(.Subnet)"), (if .EnableIPv6 then "--ipv6" else empty end), (if .Internal then "--internal" else empty end), .Name] | join(" ")')
+    fi
+  fi
   # Whoever manages the stacks folder (Arcane as uid 65532, say) can manage this one.
   chown --reference="$owner" "$DIR" "$FILE" "$DIR/.env"
 
-  up() { docker compose -p "$PROJECT" -f "$FILE" up -d 2>&1; }
+  # (Without a terminal: when a volume has settings that the file lacks, Compose
+  # asks if it may delete the data in it. The answer is no, and nobody would see it.)
+  up() { docker compose -p "$PROJECT" -f "$FILE" up -d 2>&1 </dev/null; }
+  # The old container, under its name. Stopped first: Docker may still be doing
+  # that, and "start" would take it for a running one.
+  start_old() {
+    docker rename "$OLD_ID" torproxy >/dev/null 2>&1
+    docker stop "$OLD_ID" >/dev/null 2>&1
+    docker start "$OLD_ID" >/dev/null
+  }
   undo() { # called by "finish"
     case "$PLAN" in
       move)
         warn "putting the previous image back, in the same stack"
-        # Its registry digest when it has one, else the local image.
-        ref=$(docker image inspect -f '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$OLD_IMAGE" 2>/dev/null || true)
-        ref=${ref:-$OLD_IMAGE}
-        # and publish it where it was before, not where this run wanted it
-        sed -i -e "s|$IMAGE@$digest|$ref|" -e '/^    ports:$/,/^    volumes:$/{//!d}' -e "s|^    ports:\$|    ports: $OLD_PORTS|" "$FILE"
-        # First remove what the switch left: "up" takes a container that Docker is
-        # still stopping for a running one, and leaves a half-made one as it is.
-        for id in $(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT"); do docker rm -f "$id" >/dev/null; done
-        out=$(up) || { printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"; }
+        # First remove what the switch made: "up" leaves a half-made container as it is.
+        for id in $(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$PROJECT"); do
+          [ "$id" = "$OLD_ID" ] || docker rm -f "$id" >/dev/null
+        done
+        if ! start_old 2>/dev/null; then
+          # Compose has removed the old container, or is about to: make it again, from
+          # its registry digest when it has one, else the local image,
+          for _ in {1..100}; do docker container inspect "$OLD_ID" >/dev/null 2>&1 || break; sleep 0.1; done
+          ref=$(docker image inspect -f '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$OLD_IMAGE" 2>/dev/null || true)
+          ref=${ref:-$OLD_IMAGE}
+          # and publish it where it was before, not where this run wanted it.
+          sed -i -e "s|$IMAGE@$digest|$ref|" -e '/^    ports:$/,/^    volumes:$/{//!d}' -e "s|^    ports:\$|    ports: $OLD_PORTS|" "$FILE"
+          out=$(up) || { printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"; }
+        fi
         mv "$FILE" "$FILE.failed"
         ;;
       replace)
         warn "putting the previous container back"
         docker compose -p "$PROJECT" -f "$FILE" down >/dev/null 2>&1 || true
-        ! docker container inspect torproxy-replaced >/dev/null 2>&1 || docker rename torproxy-replaced torproxy
-        docker start torproxy >/dev/null || warn "that failed; look at: docker ps -a"
+        start_old || warn "that failed; look at: docker ps -a"
         mv "$FILE" "$FILE.failed"
         ;;
       new)
@@ -532,7 +552,9 @@ elif [ "$TIMER" = 1 ]; then
   warn "no systemd here, so no timer. Run $UPDATER from another scheduler."
 fi
 if [ -n "$NOTIFY" ]; then
-  if curl -fsS -m 20 -d "torproxy-update: installed on $(hostname); updates and failures will be reported here" "$NOTIFY" >/dev/null 2>&1; then ok "test notification sent"
+  # (Whoever knows the URL can use it, so it is not on curl's command line, as in torproxy-update.sh.)
+  if printf 'url = "%s"\n' "${NOTIFY//\\/\\\\}" |
+    curl -fsS -m 20 -K - -d "torproxy-update: installed on $(hostname); updates and failures will be reported here" >/dev/null 2>&1; then ok "test notification sent"
   else warn "could not send a test notification to $NOTIFY"; fi
 fi
 
@@ -547,5 +569,6 @@ if [ "$PLAN" = move ]; then
   echo
   echo "  The stack \"$PROJECT\" is still listed in its old manager. Removing it there also"
   echo "  removes this container (same project name). Do not tick \"remove volumes\", and then run:"
+  [ -z "$NETWORK" ] || echo "    sudo $NETWORK     (if it is gone too)"
   echo "    sudo docker compose -p $PROJECT -f $FILE up -d"
 fi

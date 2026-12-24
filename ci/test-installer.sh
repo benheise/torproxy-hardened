@@ -142,6 +142,7 @@ echo "$*" >> "$top/systemctl"
 STUB
 cat > "$top/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+echo "$*" >> "$top/curl"
 while [[ $# -gt 1 ]]; do [[ "$1" != -o ]] || echo "not cosign" > "$2"; shift; done
 STUB
 cat > "$top/bin/cosign" <<'STUB'
@@ -163,7 +164,7 @@ start() { # NAME: an empty host, B is published. False if the case is not wanted
   name=$1
   [[ "$name" =~ $only ]] || return 1
   remove_all >/dev/null 2>&1 || true
-  rm -rf "$root" "$top/stacks" "$top/other" "$top/firewall-is-active" "$top/systemctl" "$top/fail" "$top/unsigned" \
+  rm -rf "$root" "$top/stacks" "$top/other" "$top/firewall-is-active" "$top/systemctl" "$top/curl" "$top/fail" "$top/unsigned" \
     && mkdir -p "$root"/{sbin,units,state} "$top/other" && echo 3 > "$top/cosign-version" && publish b \
     || { echo "test-installer.sh: could not prepare the case \"$name\"" >&2; exit 1; }
 }
@@ -172,8 +173,12 @@ run() { # [OPTION...]: sets rc and out
   rc=0
   out=$(env "${environment[@]}" HEALTH_TIMEOUT=3 setsid -w bash "$installer" --dir "$top/stacks/torproxy" "$@" 2>&1 </dev/null) || rc=$?
 }
-launch() { # "run --yes" in the background, as the process group $pid. (The shell would make it ignore SIGINT.)
-  env --default-signal=INT,TERM,HUP "${environment[@]}" HEALTH_TIMEOUT=60 setsid bash "$installer" --yes --dir "$top/stacks/torproxy" > "$top/other/out" 2>&1 & pid=$!
+at_terminal() { # [OPTION...]: the same at a terminal where nobody types
+  rm -f "$top/other/keys"; mkfifo "$top/other/keys"; rc=0
+  out=$(env "${environment[@]}" HEALTH_TIMEOUT=3 timeout 60 script -qec "bash $installer --dir $top/stacks/torproxy $*" /dev/null 2>&1 <>"$top/other/keys") || rc=$?
+}
+launch() { # [HEALTH_TIMEOUT]: "run --yes" in the background, as the process group $pid. (The shell would make it ignore SIGINT.)
+  env --default-signal=INT,TERM,HUP "${environment[@]}" "HEALTH_TIMEOUT=${1:-60}" setsid bash "$installer" --yes --dir "$top/stacks/torproxy" > "$top/other/out" 2>&1 & pid=$!
 }
 landed() { rc=0; wait "$pid" || rc=$?; out=$(cat "$top/other/out"); }
 poll() { local _; for _ in {1..600}; do ! "$@" || return 0; sleep 0.05; done; echo "FAIL  waited in vain for: $*"; failed=$((failed + 1)); }
@@ -214,6 +219,10 @@ published() { # what port 9050 of the container is published on
   docker container inspect torproxy | jq -r '[.[0].HostConfig.PortBindings["9050/tcp"][] | .HostIp + ":" + .HostPort] | sort | join(" ")'
 }
 bridge() { docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' torproxy; }
+removed_there() { # the old manager removes its stack; then the commands that "run" ended with
+  docker rm -f torproxy other >/dev/null 2>&1; docker network rm torproxy >/dev/null
+  bash -e <<<"$(sed -n '/^  The stack .* is still listed/,$ s/^    sudo \(docker [^(]*\).*/\1/p' <<<"$out")" >/dev/null 2>&1
+}
 lacks() { ! grep -q "$@"; }
 gone() { ! docker container inspect "$1" >/dev/null 2>&1; }
 state=(-p 127.0.0.1:9050:9050 -v arti-data:/var/lib/arti)   # "docker run" as in README.md
@@ -235,6 +244,7 @@ if start "options reach the settings"; then
   run --yes --mode notify --soak-hours 72 --notify https://ntfy.example/x --ping https://ping.example/y --no-timer; expect 0 "$B" "Done."
   claim "all of them" test "$(grep -cxE 'MODE=notify|MIN_RELEASE_AGE_HOURS=72|NOTIFY_URL=https://ntfy.example/x|PING_URL=https://ping.example/y' "$conf")" = 4
   claim "no timer" lacks enable <(cat "$top/systemctl" 2>/dev/null)
+  claim "sends a test notification" grep -q "installed on" "$top/curl"; claim "without the URL in the list of processes" lacks ntfy.example "$top/curl"
   printf '  MODE=update\n' >> "$conf"; run --yes --mode notify; claim "also over an indented line" test "$(grep -c 'MODE=' "$conf")$(tail -n 1 "$conf")" = 2MODE=notify
 fi
 if start "on the LAN only with the allow-list"; then
@@ -255,15 +265,32 @@ if start "docker run with a folder for its state keeps its guards"; then
   install -d -o 65532 -g 65532 "$top/other/state"; by_hand -p 127.0.0.1:9050:9050 -v "$top/other/state:/var/lib/arti"; run --yes; expect 0 "$B" "Done."
   claim "the same guards" same_guards
 fi
-if start "a stack from Portainer is moved"; then portainer; run --yes; expect 0 "$B" "Done."; claim "with its guards" same_guards; fi
+if start "a stack from Portainer is moved"; then
+  portainer; run --yes; expect 0 "$B" "Done."; claim "with its guards" same_guards; claim "with a network of its own" lacks 'external: true' "$file"
+  claim "it can be removed there, and started again as told" removed_there; expect 0 "$B" ""; claim "with the same guards" same_guards
+fi
 if start "a LAN port is kept, on one address"; then by_hand -p 9050:9050 -v arti-data:/var/lib/arti; run --yes; expect 0 "$B" "Done."; claim "the LAN address" grep -qx "TORPROXY_LAN_IP=$lan" "$dotenv"; fi
 fixed_bridge='s|^    # driver_opts:|    driver_opts:|; s|^    #   com.docker.network.bridge.name|      com.docker.network.bridge.name|'
 if start "a fixed bridge name is kept"; then # deploy/lan-firewall's BRIDGE rules match it
-  portainer "$fixed_bridge"; run --yes; expect 0 "$B" "Done."; claim "the same bridge" test "$(bridge)" = br-torproxy
+  portainer "$fixed_bridge"; run --yes; expect 0 "$B" "Done."; claim "the same bridge" test "$(bridge)" = br-torproxy; claim "which the file names" grep -qE '^ +com.docker.network.bridge.name: br-torproxy$' "$file"
+  claim "after a removal there" removed_there; claim "still" test "$(bridge)" = br-torproxy
 fi
 if start "also while another container uses that network"; then
   portainer "$fixed_bridge"; docker run -d --name other --network torproxy "$img@$A" >/dev/null; run --yes; expect 0 "$B" "Done."
   claim "the same bridge" test "$(bridge)" = br-torproxy
+fi
+subnet() { docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' torproxy; }
+own_subnet='s|^    name: torproxy$|&\n    ipam: {config: [{subnet: 172.31.7.0/24}]}|' other_key='s|^      - torproxy$|      - tor|; /^networks:/,$ s|^  torproxy:$|  tor:|'
+for was in "that another container uses" "under another key in the compose text"; do
+  if start "a network with a subnet of its own, $was"; then
+    if [[ "$was" == under* ]]; then portainer "$own_subnet; $other_key"; else portainer "$own_subnet"; docker run -d --name other --network torproxy "$img@$A" >/dev/null; fi
+    run --yes; expect 0 "$B" "Done."; claim "keeps it" test "$(subnet)" = 172.31.7.0/24
+    claim "after a removal there" removed_there; expect 0 "$B" ""; claim "too" test "$(subnet)" = 172.31.7.0/24
+  fi
+done
+own_volume='/^volumes:/,$ s|^  arti-data:$|&\n    labels: {of: mine}|'
+if start "a volume with settings of its own is kept, without a question that waits unseen"; then
+  portainer "$own_volume"; at_terminal --yes; expect 0 "$B" "Done."; claim "with its guards" same_guards
 fi
 
 # What would be lost or opened needs a yes, which --yes is not.
@@ -308,10 +335,21 @@ for was in "docker run" Portainer; do
     publish bad; old_proxy; launch; poll said "waiting for it"; while kill -INT -- "-$pid" 2>/dev/null; do sleep 0.05; done; landed
     expect 130 "$A" "putting the previous"; claim "with its guards" same_guards
   fi
+  if start "cut short while Docker is still stopping the old container: $was"; then
+    old_proxy; docker kill -s USR1 torproxy >/dev/null; since=$(date +%s.%N); launch; poll sent 15; kill -INT -- "-$pid"; landed
+    expect 130 "$A" "putting the previous"; sleep 3; expect 130 "$A" ""; claim "and no other container is left" test "$(docker ps -a --format '{{.Names}}' | grep -vx registry)" = torproxy
+  fi
+  if start "Ctrl-C while the old proxy is being put back: $was"; then
+    publish bad; old_proxy; launch 2; poll said "putting the previous"; while kill -INT -- "-$pid" 2>/dev/null; do sleep 0.03; done; landed
+    expect 1 "$A" "putting the previous"; claim "with its guards" same_guards
+  fi
 done
-if start "cut short while Docker is still stopping the old container"; then
-  portainer; docker kill -s USR1 torproxy >/dev/null; since=$(date +%s.%N); launch; poll sent 15; kill -INT -- "-$pid"; landed
-  expect 130 "$A" "putting the previous image back"; sleep 3; expect 130 "$A" ""
+if start "Compose does not get to the old container"; then
+  portainer; id=$(docker container inspect -f '{{.Id}}' torproxy); echo "compose -p torproxy -f $file up -d" > "$top/fail"; run --yes; expect 1 "$A" "putting the previous image back"
+  claim "it is not replaced" test "$(docker container inspect -f '{{.Id}}' torproxy)" = "$id"
+fi
+if start "an image that never works: docker run on the network of a stack that is gone"; then
+  portainer; docker rm -f torproxy >/dev/null; publish bad; by_hand "${state[@]}" --network torproxy; run --yes; expect 1 "$A" "putting the previous container back"
 fi
 if start "a command that fails halfway"; then echo "rename torproxy torproxy-replaced" > "$top/fail"; by_hand "${state[@]}"; run --yes; expect 1 "$A" "putting the previous container back"; fi
 
@@ -336,6 +374,10 @@ if start "a stack on this host stays where it is"; then
   settings tor "$top/other/tor/compose.yaml" mytor; run --yes; container=tor expect 0 "$B" "Done."
   claim "in its own file" grep -q "$B" "$top/other/tor/compose.yaml"; claim "with its settings" grep -qx COMPOSE_PROJECT=mytor "$conf"
   claim "which the service may write" grep -qx "ReadWritePaths=\"$top/other/tor\"" "$root/units/torproxy-update.service.d/compose-dir.conf"
+fi
+if start "and keeps a volume whose settings changed, without a question that waits unseen"; then
+  stack "$top/other/tor/compose.yaml" "$own_volume"; docker compose -p mytor -f "$top/other/tor/compose.yaml" up -d >/dev/null 2>&1; guards=$(guards_now)
+  stack "$top/other/tor/compose.yaml"; settings torproxy "$top/other/tor/compose.yaml" mytor; at_terminal --yes; expect 0 "$B" "Done."; claim "with its guards" same_guards
 fi
 if start "a stack that is down is not replaced by a new one"; then stack "$top/other/tor/compose.yaml"; settings torproxy "$top/other/tor/compose.yaml" mytor; run --yes; expect 1 "" "names the stack in $top/other/tor/compose.yaml"; fi
 if start "settings for a stack that is gone make way for a new one"; then settings tor "$top/other/gone.yaml" mytor; run --yes; expect 0 "$B" "Done."; fi
