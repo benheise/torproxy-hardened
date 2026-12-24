@@ -91,6 +91,7 @@ gates() {
 # --- publishing
 # A registry: $T/tags/TAG holds a digest, and $T/blobs/DIGEST what is sent for it
 # (or, when somebody asks for the digest itself, what $T/instead-DIGEST names).
+# $T/stale-TAG is an old answer: the first one, when somebody asks for that tag.
 # The stand-in for verify-image.sh takes an index as ours if $T/signed has its
 # digest, and $T/scanned holds when an image was scanned last. The clone has the
 # commits 1, 2 and 3, and 4 on another branch; there is no commit 5.
@@ -123,7 +124,8 @@ echo "$*" >> "$T/calls"
 case $3 in
   inspect)
     ref=$4; key=${ref##*[:@]}
-    if [[ "$ref" == *@* ]]; then digest=$(cat "$T/instead-sha256:$key" 2>/dev/null || echo "sha256:$key"); else digest=$(cat "$T/tags/$key" 2>/dev/null) || { echo "ERROR: $ref: not found" >&2; exit 1; }; fi
+    if [[ "$ref" == *@* ]]; then digest=$(cat "$T/instead-sha256:$key" 2>/dev/null || echo "sha256:$key"); elif [[ -e "$T/stale-$key" ]]; then digest=$(cat "$T/stale-$key"); rm "$T/stale-$key"; else digest=$(cat "$T/tags/$key" 2>/dev/null) || { echo "ERROR: $ref: not found" >&2; exit 1; }; fi
+    [[ -e "$T/blobs/$digest" ]] || { echo "ERROR: httpReadSeeker: failed open: content at https://registry/v2/torproxy/manifests/$digest not found: not found" >&2; exit 1; }
     if [[ "$5" == --raw ]]; then cat "$T/blobs/$digest"
     elif [[ -e "$T/gone" ]]; then echo "ERROR: failed to copy: content of a platform image not found: not found" >&2; exit 1   # it reads them all
     else echo "{\"digest\":\"$digest\"}"; fi ;;
@@ -215,6 +217,8 @@ moving() { # promote|release
   case_of "another index of the same images"; image current 3 20; jq -c . "$T/blobs/$current" > "$T/index"; new=sha256:$(sha256sum "$T/index" | cut -d' ' -f1); mv "$T/index" "$T/blobs/$new"; touch "$T/signed/$new"
   now "$current"; publish "$cmd" "$new"; expect $kept "it points at the same images ($current)"; claim "the tag" at "$current"
   case_of "the same image again"; image new 3 20; now "$new"; publish "$cmd" "$new"; expect 0 "$t -> $new"
+  claim "writes nothing to the tag" is "$(grep -cF -- "--tag registry/torproxy:$t " "$T/calls")" 0
+  case_of "the registry says so, but the tag has moved on"; image current 3 21; image old 3 20; now "$current"; echo "$old" > "$T/stale-$t"; publish "$cmd" "$old"; expect 1 "$t resolves to $current, not the signed digest $old"; claim "the tag" at "$current"
 
   # If the order can't be told, it is an error. So it is when the image that would stay isn't ours, but for a versioned tag that is a warning.
   case_of "an image that can't be verified"; image current 1 19; image new 3 20; rm "$T/signed/$new"; now "$current"; publish "$cmd" "$new"; expect 1 "check(s) failed"; claim "the tag" at "$current"
@@ -224,8 +228,11 @@ moving() { # promote|release
   case_of "the current one names no commit of this clone"; image current 5 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 1 "'${commit[5]}' is not a commit in this clone"; claim "the tag" at "$current"
   case_of "the current one is from another branch"; image current 4 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 1 "neither of their commits ${commit[4]} and ${commit[3]} follows from the other"; claim "the tag" at "$current"
   case_of "the registry does not say where the tag points"; image current 3 20; image new 3 21; now "$current"; touch "$T/no-registry"; publish "$cmd" "$new"; expect 1 "could not read where registry/torproxy:$t points"
+  case_of "the registry knows the tag, but not its index"; image current 3 21; image old 3 20; now "$current"; rm "$T/blobs/$current"; publish "$cmd" "$old"; expect 1 "could not read where registry/torproxy:$t points"; claim "the tag" at "$current"
+  publish ALLOW_ROLLBACK=1 "$cmd" "$old"; name+=", ALLOW_ROLLBACK=1"; expect 0 "$t -> $old"; claim "the tag" at "$old"
   case_of "the registry answers with another index"; image current 3 21; image new 3 20; image old 1 19; now "$current"; echo "$old" > "$T/instead-$current"; publish "$cmd" "$new"; expect 1 "with something else"; claim "the tag" at "$current"
   case_of "the registry does not move the tag"; image current 1 19; image new 3 20; now "$current"; touch "$T/stuck-$t"; publish "$cmd" "$new"; expect 1 "$t resolves to $current, not the signed digest $new"
+  case_of "the registry does not move the last tag"; image current 1 19; image new 3 20; now "$current"; touch "$T/stuck-${day:-$t}"; publish "$cmd" "$new"; expect 1 "${day:-$t} resolves to $current, not the signed digest $new"
 }
 promoting() { moving promote; }
 releasing() { moving release; }

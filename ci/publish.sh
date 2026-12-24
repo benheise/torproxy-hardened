@@ -72,10 +72,13 @@ verify() { # DIGEST [DIR]: verify the image as a consumer would, once
     "$root/scripts/verify-image.sh" "$IMAGE@$1" "$dir" || return 1
   documents[$1]=$dir
 }
+declare -A there=()   # TAG -> 1 if it was at the image already
 move() { # DIGEST TAG...: point the tags at the image, and check that they do
   local digest=$1 t got args=(); shift
-  for t in "$@"; do args+=(--tag "$IMAGE:$t"); done
-  docker buildx imagetools create "${args[@]}" "$IMAGE@$digest"
+  # Nothing is written to a tag that is there already. If that answer of the registry
+  # was an old one, the check below fails, instead of the tag moving back.
+  for t in "$@"; do [[ -n "${there[$t]:-}" ]] || args+=(--tag "$IMAGE:$t"); done
+  (( ! ${#args[@]} )) || docker buildx imagetools create "${args[@]}" "$IMAGE@$digest"
   for t in "$@"; do
     got=$(digest_of "$IMAGE:$t")
     [[ "$got" == "$digest" ]] || die "$IMAGE:$t resolves to $got, not the signed digest $digest"
@@ -90,14 +93,20 @@ may_move() { # TAG DIGEST: sets keep to the reason to leave the tag where it is,
   local current order arch changed old new
   keep="" level=notice
   if ! current=$(digest_of "$IMAGE:$1" 2>"$tmp/err"); then
-    [[ "$(tail -n 1 "$tmp/err")" == *": not found" ]] || { cat "$tmp/err" >&2; die "could not read where $IMAGE:$1 points"; }
-    return 0   # there is no such tag yet
+    # "Not found" has to be about the tag. If the registry knows the tag, but not the
+    # index that it points at, the message ends the same way, after a digest.
+    if [[ "$(tail -n 1 "$tmp/err")" == *"$IMAGE:$1: not found" ]]; then return 0; fi   # there is no such tag yet
+    cat "$tmp/err" >&2
+    [[ "${ALLOW_ROLLBACK:-}" == 1 ]] || die "could not read where $IMAGE:$1 points (ALLOW_ROLLBACK=1 moves the tag without this check)"
+    return 0
   fi
-  if [[ "$current" == "$2" || "${ALLOW_ROLLBACK:-}" == 1 ]]; then return 0; fi
+  if [[ "$current" == "$2" ]]; then there[$1]=1; return 0; fi
+  if [[ "${ALLOW_ROLLBACK:-}" == 1 ]]; then return 0; fi
   compare_commits "$current" "$2"
   if [[ $order == later ]]; then return 0; fi
-  # A tag is only left on an image that is ours. If it isn't, or its attestations
-  # are gone, a person has to look at it. No release waits for a versioned tag, though.
+  # A tag is only left on an image that is ours. If that can't be verified, because its
+  # attestations are gone, say, a person has to look at it. For a versioned tag a
+  # warning will do: "promote" goes on, so that the release does not wait for it.
   if ! verify "$current" >&2; then
     keep="could not verify $current, which $IMAGE:$1 points at (ALLOW_ROLLBACK=1 moves the tag without this check)" level=warning
     [[ "$cmd" == promote ]] || die "$keep"
@@ -130,7 +139,10 @@ compare_commits() { # DIGEST-A DIGEST-B: sets order to same, later or earlier: B
   else die "$no_order: neither of their commits $a and $b follows from the other"
   fi
 }
-scanned() { # DIGEST ARCH: the newest signed scan of that image (epoch)
+# The newest signed scan of an image (epoch): DIGEST ARCH. cosign leaves out, without a
+# word, a report that the registry refuses to send. The image then looks older than it
+# is. That matters only here, between two builds of the same commit.
+scanned() {
   jq -r '.metadata.scanFinishedOn | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601' "${documents[$1]}/vuln-$2.json"
 }
 
