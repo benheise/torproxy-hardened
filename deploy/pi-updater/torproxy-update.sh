@@ -259,15 +259,20 @@ case $BACKEND in
       # complete before the original changes: a failed write puts it back, and
       # step 0 does after a power loss.
       if [[ "$1" != "$(read_file)" ]]; then
-        cp -p "$COMPOSE_FILE" "$COMPOSE_FILE.previous.tmp" \
-          && sync "$COMPOSE_FILE.previous.tmp" \
-          && mv "$COMPOSE_FILE.previous.tmp" "$COMPOSE_FILE.previous" || return 1
+        # (A rollback goes back to that copy. So it needs no new one, and no disk space.)
+        if [[ "$1" != "$(cat "$COMPOSE_FILE.previous" 2>/dev/null)" ]]; then
+          cp -p "$COMPOSE_FILE" "$COMPOSE_FILE.previous.tmp" \
+            && sync "$COMPOSE_FILE.previous.tmp" \
+            && mv "$COMPOSE_FILE.previous.tmp" "$COMPOSE_FILE.previous" || return 1
+        fi
         if ! { printf '%s\n' "$1" > "$COMPOSE_FILE" && sync "$COMPOSE_FILE"; }; then
           cat "$COMPOSE_FILE.previous" > "$COMPOSE_FILE"
           return 1
         fi
       fi
-      docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" up -d >/dev/null
+      # Not from the terminal, where Compose may ask if it can delete a volume whose
+      # settings changed, and wait. Without an answer it keeps the volume.
+      docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" up -d >/dev/null </dev/null
     }
     ;;
   portainer)

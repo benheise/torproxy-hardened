@@ -245,7 +245,7 @@ rollbacks() {
   rm "$T/refused"; run; expect 1 "$A" "rolled back to $A, which works"
 
   start "a disk that fills up does not keep a bad image"; echo "$B" > "$T/bad"
-  printf '%s\n' "$T/state/pending-torproxy.tmp" "$T/state/skip-torproxy.tmp" > "$T/fill-disk"; run; expect 1 "$A" "rolled back to $A, which works"
+  printf '%s\n' "$T/state/pending-torproxy.tmp" "$T/state/skip-torproxy.tmp" "$T/compose.yaml.previous.tmp" > "$T/fill-disk"; run; expect 1 "$A" "rolled back to $A, which works"
   claim "and says that it will be back" sent "will be tried again, because"
 
   start "outage during the update does not blame the image"
