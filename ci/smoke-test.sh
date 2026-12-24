@@ -21,11 +21,12 @@ suffix="$$-$RANDOM"
 main="torproxy-smoke-$suffix"
 bridge="torproxy-smoke-br-$suffix"
 vol="torproxy-smoke-$suffix"
+helper=""
 tmp=$(mktemp -d)
 failures=0
 
 cleanup() {
-  docker rm -f "$main" "$bridge" >/dev/null 2>&1 || true
+  docker rm -fv "$main" "$bridge" $helper >/dev/null 2>&1 || true
   docker volume rm "$vol" "$vol-br" "$vol-cfg" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
@@ -37,6 +38,27 @@ fail() { printf 'FAIL  %s\n' "$*"; failures=$((failures + 1)); }
 # bootstraps inside them.
 hardened=(--read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128
   --memory 512m --memory-swap 512m --cpus 2 --oom-score-adj 500)
+
+# Wait until Arti answers a SOCKS5 greeting, for up to a minute and as long as
+# the container runs. Sets port, and greeting to the answer.
+wait_socks() { # CONTAINER
+  local end=$((SECONDS + 60))
+  greeting="no answer"
+  while (( SECONDS < end )) && [[ "$(docker inspect "$1" --format '{{.State.Status}}')" == running ]]; do
+    port=$(docker port "$1" 9050/tcp | sed -n '1s/.*://p')
+    if greeting=$(python3 - "$port" 2>/dev/null <<'PY'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
+s.sendall(b"\x05\x01\x00")          # SOCKS5, one method: no authentication
+answer = s.recv(2)                 # empty if only Docker's own proxy is there
+print(answer.hex() or sys.exit(1))
+PY
+    ); then return 0; fi
+    greeting="no answer"
+    sleep 0.5
+  done
+  return 1
+}
 
 # --- image metadata -----------------------------------------------------------
 user=$(docker image inspect "$image" --format '{{.Config.User}}')
@@ -60,30 +82,24 @@ if ! docker run -d --name "$main" "${hardened[@]}" -v "$vol:/var/lib/arti" -p 12
   fail "container did not start"
   exit 1
 fi
-sleep 5
-state=$(docker inspect "$main" --format '{{.State.Status}}')
-if [[ "$state" == running ]]; then
+if wait_socks "$main"; then
   pass "runs with a read-only rootfs, no capabilities, no-new-privileges and a 512m limit"
 else
-  fail "container is '$state' after start"; docker logs --tail 30 "$main" || true
+  fail "container is '$(docker inspect "$main" --format '{{.State.Status}}')' and does not answer on 9050"
+  docker logs --tail 30 "$main" || true
   exit 1
 fi
+if [[ "$greeting" == 0500 ]]; then pass "SOCKS5 handshake on 9050"; else fail "SOCKS5 handshake returned '$greeting'"; fi
+
+# Not only /bin/sh: nothing that could run a script or install a package.
+tools=$(docker export "$main" | tar -t | sed -nE '\#(^|/)s?bin/(sh|ash|bash|dash|zsh|busybox|apk)$#p')
+if [[ -z "$tools" ]]; then pass "no shell, busybox or apk among the files"; else fail "image contains ${tools//$'\n'/ }"; fi
 
 quota=$(docker logs "$main" 2>&1 | sed -n 's/.*Memory quota tracking initialised \(max=[^ ]*\).*/\1/p' | sed -n 1p || true)
 if [[ "$quota" == "max=256" ]]; then pass "Arti memory quota max=256 MiB"; else fail "Arti memory quota is '${quota:-not logged}', expected max=256 MiB"; fi
 
 puser=$(docker top "$main" -o pid,user,args 2>/dev/null | awk 'NR > 1 && $3 ~ /arti$/ {print $2}' | sed -n 1p || true)
 if [[ "$puser" == 65532 ]]; then pass "arti runs as UID 65532"; else fail "arti runs as '$puser'"; fi
-
-port=$(docker port "$main" 9050/tcp | sed -n '1s/.*://p')
-greeting=$(python3 - "$port" 2>/dev/null <<'PY'
-import socket, sys
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
-s.sendall(b"\x05\x01\x00")          # SOCKS5, one method: no authentication
-print(s.recv(2).hex())
-PY
-) || greeting="no answer"
-if [[ "$greeting" == 0500 ]]; then pass "SOCKS5 handshake on 9050"; else fail "SOCKS5 handshake returned '$greeting'"; fi
 
 # --- live Tor -----------------------------------------------------------------
 if [[ "$require_tor" == 1 ]]; then
@@ -129,8 +145,7 @@ code=$(docker inspect "$main" --format '{{.State.ExitCode}}')
 if [[ "$code" == 0 && "$ms" -lt 5000 ]]; then pass "clean stop in ${ms} ms (exit 0)"; else fail "stop took ${ms} ms, exit $code"; fi
 
 docker start "$main" >/dev/null
-sleep 5
-if [[ "$(docker inspect "$main" --format '{{.State.Status}}')" == running ]]; then
+if wait_socks "$main"; then
   pass "restarts on the existing data volume"
 else
   fail "restart on the existing data volume"; docker logs --tail 20 "$main" || true
@@ -178,7 +193,7 @@ chmod 0644 "$tmp/bridges.toml"
 docker volume create "$vol-cfg" >/dev/null
 helper=$(docker create -v "$vol-cfg:/cfg" "$image")
 tar --owner=0 --group=0 --numeric-owner -C "$tmp" -cf - bridges.toml | docker cp -a - "$helper:/cfg/"
-docker rm "$helper" >/dev/null
+docker rm -v "$helper" >/dev/null
 launched=0
 if ! docker run -d --name "$bridge" "${hardened[@]}" -v "$vol-br:/var/lib/arti" \
   -v "$vol-cfg:/etc/arti/arti.d:ro" "$image" >/dev/null; then
