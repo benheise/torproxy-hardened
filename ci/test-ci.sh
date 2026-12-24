@@ -155,9 +155,9 @@ image() { # NAME COMMIT DAY [ARM64]: a signed index, its digest in the variable 
   mv "$T/index" "$T/blobs/$digest"; touch "$T/signed/$digest"
   printf -v "$1" %s "$digest"
 }
-scanned() { # [ARCH...]: scans and pushed images of this run, both by default
+scanned() { # the scans and pushed images of this run
   local a
-  for a in "${@:-amd64}" ${1:-arm64}; do mkdir -p "$T/scans/scan-default-$a"; echo "$a" > "$T/scans/scan-default-$a/platform"; digest_for "$a" > "$T/scans/scan-default-$a/digest"; done
+  for a in amd64 arm64; do mkdir -p "$T/scans/scan-default-$a"; echo "$a" > "$T/scans/scan-default-$a/platform"; digest_for "$a" > "$T/scans/scan-default-$a/digest"; done
 }
 publish() { # [VAR=VALUE...] COMMAND [DIGEST]
   local env=(); while [[ "$1" == *=* ]]; do env+=("$1"); shift; done
