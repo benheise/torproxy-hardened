@@ -5,7 +5,9 @@ Documentation=https://github.com/benheise/torproxy-hardened/tree/main/deploy/lan
 # reachable unfiltered at boot, and re-apply them whenever Docker restarts.
 # If the settings are missing or invalid the script drops every LAN client
 # and this unit fails: the port is closed, not open, and the failure shows in
-# `systemctl --failed`.
+# `systemctl --failed`. After network-pre.target: ufw, nftables and
+# netfilter-persistent load their rules before it, and may flush ours.
+After=network-pre.target
 Before=docker.service
 PartOf=docker.service
 
