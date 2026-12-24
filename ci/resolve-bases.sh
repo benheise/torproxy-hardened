@@ -56,7 +56,7 @@ resolve() { # NAME: check that base image and write its line to $tmp/NAME
   # Chainguard writes the claim as the bare repository, or (newer signatures)
   # as repository@digest; a tag may also appear. Anything else is another
   # repository.
-  if ! jq -e --arg repo "$repo" --arg digest "$digest" 'any(.[];
+  if ! jq -es --arg repo "$repo" --arg digest "$digest" 'any(.[][];
         (.critical.identity."docker-reference" // "") as $r
         | .critical.image."docker-manifest-digest" == $digest
         and ($r == $repo or $r == "\($repo)@\($digest)"

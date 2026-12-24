@@ -36,11 +36,12 @@ today=$(date -u +%F)
 
 rm -f "$out/gate.txt"
 
-# A report without findings must be a scan that found none.
+# A report without findings must be a scan that found none. (-s: for an empty
+# file, "jq -e" of jq 1.6 succeeds.)
 for dir in "$out" ${baseline:+"$baseline"}; do
-  jq -e '.SchemaVersion == 2 and (.Results | type == "array" and length > 0)' "$dir/trivy.json" >/dev/null \
+  jq -es 'length == 1 and (.[0] | .SchemaVersion == 2 and (.Results | type == "array" and length > 0))' "$dir/trivy.json" >/dev/null \
     || { echo "gate.sh: $dir/trivy.json is missing or not a complete Trivy report" >&2; exit 2; }
-  jq -e '(.matches | type == "array") and (.distro.name // "") != ""' "$dir/grype.json" >/dev/null \
+  jq -es 'length == 1 and (.[0] | (.matches | type == "array") and (.distro.name // "") != "")' "$dir/grype.json" >/dev/null \
     || { echo "gate.sh: $dir/grype.json is missing or not a complete Grype report" >&2; exit 2; }
 done
 

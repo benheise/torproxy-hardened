@@ -62,11 +62,11 @@ gates() {
 
   # A report that is not complete is no pass, and no reason to compare either.
   start "gate: Trivy's report is cut short"; scan new trivy:CVE-1:CRITICAL:glibc:2; truncate -s -9 "$T/new/trivy.json"; echo pass > "$T/new/gate.txt"; gate; expect 2 "trivy.json is missing or not a complete Trivy report"; claim "no result" result none
-  for report in '{"SchemaVersion":2,"Results":null}' '{"SchemaVersion":2,"Results":[]}' '{"SchemaVersion":3,"Results":[{}]}'; do
-    start "gate: Trivy's report is $report"; scan new; echo "$report" > "$T/new/trivy.json"; gate; expect 2 "trivy.json is missing or not a complete"
+  for report in "" '{"SchemaVersion":2,"Results":null}' '{"SchemaVersion":2,"Results":[]}' '{"SchemaVersion":3,"Results":[{}]}'; do
+    start "gate: Trivy's report is ${report:-empty}"; scan new; echo "$report" > "$T/new/trivy.json"; gate; expect 2 "trivy.json is missing or not a complete"
   done
-  for report in '{}' '{"distro":{"name":"wolfi"},"matches":null}' '{"distro":{"name":""},"matches":[]}'; do
-    start "gate: Grype's report is $report"; scan new; echo "$report" > "$T/new/grype.json"; gate; expect 2 "grype.json is missing or not a complete"
+  for report in "" '{}' '{"distro":{"name":"wolfi"},"matches":null}' '{"distro":{"name":""},"matches":[]}'; do
+    start "gate: Grype's report is ${report:-empty}"; scan new; echo "$report" > "$T/new/grype.json"; gate; expect 2 "grype.json is missing or not a complete"
   done
   start "gate: a finding that can't be read"; scan new; echo '{"SchemaVersion":2,"Results":[{"Vulnerabilities":["CVE-1"]}]}' > "$T/new/trivy.json"; gate; claim "stops" test "$rc" -gt 1; claim "no result" result none
   start "gate: a missing report"; scan new; rm "$T/new/grype.json"; gate; expect 2 "grype.json is missing or not a complete"
@@ -235,6 +235,7 @@ esac'
 [[ " $* " == *" --certificate-identity https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main --certificate-oidc-issuer https://token.actions.githubusercontent.com "* ]] \
   || { echo "stub cosign: any signer would do: $*" >&2; exit 99; }
 ref=${*: -1}; repo=${ref%@*}
+[[ ! -e "$T/silent-${repo##*/}" ]] || exit 0
 [[ ! -e "$T/unsigned-${repo##*/}" ]] || { echo "Error: no signatures found" >&2; exit 1; }
 jq -n --arg r "$(cat "$T/signed-as-${repo##*/}" 2>/dev/null || echo "$repo")" --arg d "$(cat "$T/signed-digest-${repo##*/}" 2>/dev/null || echo "${ref#*@}")" "[{critical: {identity: {\"docker-reference\": \$r}, image: {\"docker-manifest-digest\": \$d}}}]"'
 }
@@ -247,6 +248,7 @@ base_images() {
   claim "but not among the build arguments" is "$(wc -l <<<"$out")" 4
   start_bases "one platform image that is too old"; echo 70 > "$T/old-wolfi-base"; bases; expect 1 ""; claim "says so" grep -q "was built 70 days ago (limit 60)" "$T/err"; claim "no build arguments" is "$out" ""
   start_bases "one without a signature"; touch "$T/unsigned-rust"; bases; expect 1 ""; claim "says so" grep -q "signature verification failed for cgr.dev/chainguard/rust@" "$T/err"; claim "no build arguments" is "$out" ""
+  start_bases "one about whose signature cosign says nothing"; touch "$T/silent-rust"; bases; expect 1 ""; claim "says so" grep -q "signed by Chainguard, but not as cgr.dev/chainguard/rust" "$T/err"
   start_bases "one signed as another image"; echo cgr.dev/chainguard/nginx > "$T/signed-as-glibc-dynamic"; bases; expect 1 ""; claim "says so" grep -q "signed by Chainguard, but not as cgr.dev/chainguard/glibc-dynamic" "$T/err"
   start_bases "one with a signature for another digest"; D a > "$T/signed-digest-go"; bases; expect 1 ""; claim "says so" grep -q "signed by Chainguard, but not as cgr.dev/chainguard/go" "$T/err"
 }
@@ -401,6 +403,7 @@ documents() {
   start "SBOM: the bridges variant without lyrebird"; sbom "${good[@]}"; expect 1 "FAIL  bridges variant has no lyrebird"
 
   start "VEX: the statements in this repository"; run ci/vex.sh ghcr.io/owner/repo "$(D a)" "$(D b)"; expect 0 "pkg:oci/repo@$(D b)?repository_url=ghcr.io/owner/repo"
+  start "VEX: no statements file"; mkdir -p "$T/ci" "$T/vex"; cp ci/vex.sh "$T/ci/"; : > "$T/vex/statements.json"; run "$T/ci/vex.sh" ghcr.io/owner/repo "$(D a)"; expect 1 "has a statement without"
   for change in '.status = "not affected"' 'del(.justification)' '.justification = "because"' '.subcomponents = []' 'del(.vulnerability.name)'; do
     start "VEX: a statement with $change"; mkdir -p "$T/ci" "$T/vex"; cp ci/vex.sh "$T/ci/"; jq ".statements[0] |= ($change)" vex/statements.json > "$T/vex/statements.json"; run "$T/ci/vex.sh" ghcr.io/owner/repo "$(D a)"; expect 1 "has a statement without"
   done

@@ -26,12 +26,12 @@ for d in "$@"; do
 done
 # Only what the OpenVEX specification allows: a typo has to fail here, not in the
 # scanner of whoever uses the document. "not_affected" needs its reason.
-jq -e '.author and (.statements | type == "array") and all(.statements[];
+jq -es 'length == 1 and (.[0] | .author and (.statements | type == "array") and all(.statements[];
     (.vulnerability.name | type == "string") and (.subcomponents | type == "array" and length > 0 and all(startswith("pkg:")))
     and (.status == "fixed" or .status == "affected" or .status == "under_investigation"
          or (.status == "not_affected" and (.justification | IN("component_not_present", "vulnerable_code_not_present",
              "vulnerable_code_not_in_execute_path", "vulnerable_code_cannot_be_controlled_by_adversary",
-             "inline_mitigations_already_exist")))))' "$root/vex/statements.json" >/dev/null \
+             "inline_mitigations_already_exist"))))))' "$root/vex/statements.json" >/dev/null \
   || { echo "vex.sh: vex/statements.json has a statement without a vulnerability, a package or a valid status" >&2; exit 1; }
 products=$(printf "pkg:oci/$name@%s?repository_url=$image\n" "$@" | jq -R . | jq -sc .)
 
