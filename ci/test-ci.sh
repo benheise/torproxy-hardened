@@ -30,6 +30,9 @@ claim() { # DESCRIPTION COMMAND...
   if "$@"; then echo "ok      $what"; else failed=$((failed + 1)); echo "FAIL    $what ($name)"; fi
 }
 is() { [[ "$1" == "$2" ]] || { echo "        '$1' is not '$2'"; return 1; }; }
+# $T/caches: the folder for Sigstore's keys (TUF_ROOT) and the image of each cosign call.
+# Two at the same time can't share one, so no folder is for two images, nor the default.
+own_caches() { is "$(grep -c '^shared ' "$T/caches") $(sort -u "$T/caches" | cut -d' ' -f1 | uniq -d)" "0 "; }
 D() { printf "sha256:%s" "$(printf "$1%.0s" {1..64})"; }   # a digest made of one character
 
 # --- the vulnerability gate
@@ -97,7 +100,7 @@ make_clone() {
   mkdir -p "$top/clone/scripts"; cp -R ci vex Dockerfile "$top/clone/"
   cat > "$top/clone/scripts/verify-image.sh" <<'STUB'
 #!/usr/bin/env bash
-digest=${1#*@}; echo "verify $digest" >> "$T/calls"
+digest=${1#*@}; echo "verify $digest" >> "$T/calls"; echo "${TUF_ROOT:-shared} $digest" >> "$T/caches"
 [[ -e "$T/signed/$digest" ]] || { echo "verify-image.sh: 1 check(s) failed"; exit 1; }
 mkdir -p "$2"
 jq -r '.manifests[] | "\(.platform.architecture) \(.digest)"' "$T/blobs/$digest" | while read -r arch image; do
@@ -141,7 +144,7 @@ case $3 in
     fi
     for t in "${tags[@]}"; do [[ -e "$T/stuck-$t" ]] || echo "$digest" > "$T/tags/$t"; done ;;
 esac'
-  stub cosign 'echo "cosign $*" >> "$T/calls"; [[ "$*" != *"$(cat "$T/no-attest" 2>/dev/null || echo nothing)"* ]] || { echo "Error: signing failed" >&2; exit 1; }'
+  stub cosign 'echo "cosign $*" >> "$T/calls"; echo "${TUF_ROOT:-shared} ${*: -1}" >> "$T/caches"; [[ "$*" != *"$(cat "$T/no-attest" 2>/dev/null || echo nothing)"* ]] || { echo "Error: signing failed" >&2; exit 1; }'
 }
 digest_for() { printf 'sha256:%s' "$(sha256sum <<<"$1" | cut -d' ' -f1)"; }
 image() { # NAME COMMIT DAY [ARM64]: a signed index, its digest in the variable NAME. Its images were scanned on that day; ARM64 is another day, or "=NAME" to have the arm64 image of that index
@@ -179,6 +182,7 @@ publishing() {
   claim "exactly these" is "$(grep '^cosign' "$T/calls" | sed "s#$T/scans/scan-default-##" | sort)" "$(
     for a in amd64 arm64; do for d in openvex:vex.openvex spdxjson:sbom.spdx vuln:trivy.cosign-vuln; do echo "cosign attest --yes --type ${d%:*} --predicate $a/${d#*:}.json registry/torproxy@$(digest_for $a)"; done; done | sort
     echo "cosign sign --yes --recursive registry/torproxy@$(D a)")"
+  claim "with a cache for each platform" own_caches
   claim "the VEX is about the image and the index" is "$(jq -r '.statements[0].products[]."@id" | capture("@(?<d>[^?]*)").d' "$T/scans/scan-default-arm64/vex.openvex.json" | xargs)" "$(digest_for arm64) $(D a)"
   start_publish "an attestation that fails"; scanned; echo vuln > "$T/no-attest"; publish sign "$(D a)"; expect 1 "not every attestation was made"
 
@@ -186,7 +190,7 @@ publishing() {
   claim "these" tags "$today" "$arti" "$sha"; claim "to the image" is "$(sort -u "$T"/tags/*)" "$new"
   claim "and leaves the verified documents" test -s "$T/verified/vuln-arm64.json"
   start_publish "promote for bridges"; image new 3 20; publish VARIANT=bridges promote "$new"; expect 0 "tags=bridges-$arti"; claim "these" tags "bridges-$today" "bridges-$arti" "$sha-bridges"
-  start_publish "release moves one tag"; image new 3 20; publish release "$new"; expect 0 "tags=latest"; claim "this" tags latest
+  start_publish "release moves one tag"; image new 3 20; publish release "$new"; expect 0 "tags=latest"; claim "this" tags latest; claim "with a cache of its own" own_caches
   start_publish "release for bridges"; image new 3 20; publish VARIANT=bridges release "$new"; expect 0 "tags=bridges"; claim "this" tags bridges
 }
 # When a tag is there already: the same rules for both commands.
@@ -238,6 +242,7 @@ case ${*: -1} in
   *) jq -n --arg a "$(date -u +%FT%TZ)" --arg b "$(date -u -d "$(cat "$T/old-$name" 2>/dev/null || echo 0) days ago" +%FT%TZ)" "{\"linux/amd64\": {created: \$a}, \"linux/arm64\": {created: \$b}}" ;;
 esac'
   stub cosign '
+echo "${TUF_ROOT:-shared} ${*: -1}" >> "$T/caches"
 [[ " $* " == *" --certificate-identity https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main --certificate-oidc-issuer https://token.actions.githubusercontent.com "* ]] \
   || { echo "stub cosign: any signer would do: $*" >&2; exit 99; }
 ref=${*: -1}; repo=${ref%@*}
@@ -248,6 +253,7 @@ jq -n --arg r "$(cat "$T/signed-as-${repo##*/}" 2>/dev/null || echo "$repo")" --
 bases() { rc=0; out=$(PATH="$T/bin:$PATH" "$T/ci/resolve-bases.sh" 2>"$T/err") || rc=$?; }   # out: only standard output
 base_images() {
   start_bases "four build arguments"; bases; expect 0 "RUNTIME_BASE=cgr.dev/chainguard/glibc-dynamic@sha256:"
+  claim "with a cache for each cosign" own_caches
   claim "in the order of the Dockerfile" is "$(cut -d= -f1 <<<"$out" | xargs)" "RUST_IMAGE GO_IMAGE WOLFI_BASE RUNTIME_BASE"
   start_bases "one old platform image"; echo 20 > "$T/old-go"; bases; expect 0 "RUST_IMAGE="
   claim "warns" grep -q "::warning::cgr.dev/chainguard/go:latest is 20 days old" "$T/err"

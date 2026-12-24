@@ -47,7 +47,9 @@ resolve() { # NAME: check that base image and write its line to $tmp/NAME
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "could not resolve $ref"
   repo=${ref%:*}
   pinned="$repo@$digest"
-  if ! out=$("$cosign" verify --certificate-identity "$identity" \
+  # (Each with a folder of its own for Sigstore's keys: cosign processes that refresh the
+  # same one at the same time fail now and then, with "failed to persist metadata".)
+  if ! out=$(TUF_ROOT="$tmp/tuf-$name" "$cosign" verify --certificate-identity "$identity" \
       --certificate-oidc-issuer "$issuer" "$pinned" 2>"$tmp/$name.err"); then
     cat "$tmp/$name.err" >&2
     die "signature verification failed for $pinned"

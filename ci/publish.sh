@@ -48,6 +48,10 @@ esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# cosign keeps Sigstore's keys in a folder. Two processes that refresh the same folder
+# at the same time fail now and then ("failed to persist metadata"), and the workflow
+# releases two variants at once.
+export TUF_ROOT=$tmp/tuf
 
 out() { [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "$1" >> "$GITHUB_OUTPUT"; echo "$1"; }
 die() { echo "::error::publish.sh: $*" >&2; exit 1; }
@@ -171,6 +175,7 @@ case $cmd in
     attest() { # SCAN-DIR
       local platform
       platform=$(cat "$1/digest")
+      export TUF_ROOT=$tmp/tuf-${platform#*:}   # not the other platform's
       cosign attest --yes "${signing[@]}" --type spdxjson --predicate "$1/sbom.spdx.json" "$IMAGE@$platform"
       cosign attest --yes "${signing[@]}" --type vuln --predicate "$1/trivy.cosign-vuln.json" "$IMAGE@$platform"
       # VEX: products are this platform's digest and the index digest, so
