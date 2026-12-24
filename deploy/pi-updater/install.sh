@@ -36,7 +36,7 @@
 #   --ping URL          dead-man's switch pinged after each run (healthchecks.io)
 #   --no-timer          do not install the timer
 #   --yes               no questions: take the default answer to each
-set -euo pipefail
+set -Eeuo pipefail
 
 # cosign verifies everything else, so it is not taken from "latest" with the
 # checksum file next to it. To move the pin, check the new binaries against
@@ -55,6 +55,7 @@ CONF=/etc/torproxy-updater.env
 UPDATER=/usr/local/sbin/torproxy-update.sh
 LIB=/usr/local/lib/torproxy
 UNITS=/etc/systemd/system
+FIREWALL=/usr/local/sbin/torproxy-lan-firewall.sh
 
 DIR=/opt/stacks/torproxy YES=0 TIMER=1
 LAN_IP="" MODE="" SOAK="" UPDATE_TIME="" NOTIFY="" PING=""
@@ -70,12 +71,32 @@ while [ $# -gt 0 ]; do
     --ping) PING=${2:?--ping needs a URL}; shift 2 ;;
     --no-timer) TIMER=0; shift ;;
     --yes | -y) YES=1; shift ;;
-    -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,/^set -E/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
 
-trap 'printf "\nSTOPPED: unexpected error at line %s of install.sh (command: %s)\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+# (-E: also in functions. A failure in a subshell is reported once, by its caller.)
+trap '[ "$BASHPID" != "$$" ] || printf "\nSTOPPED: unexpected error at line %s of install.sh (command: %s)\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+TMP=$(mktemp -d)
+SWITCHING=0   # 1 while the old proxy is down and the new one has not worked yet
+# Every way out of this script ends here: the end, "die", a failed command,
+# Ctrl-C, a closed SSH session. A switch that was not completed is undone.
+finish() {
+  local rc=$?
+  trap - ERR
+  if [ "$SWITCHING" = 1 ]; then
+    set +e
+    trap '' INT TERM HUP PIPE   # finish this, also without a terminal to write to
+    undo
+  fi
+  rm -rf "$TMP"
+  exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 n=0
 step() { n=$((n + 1)); printf '\n[%d] %s\n' "$n" "$*"; }
 ok() { printf '    ok   %s\n' "$*"; }
@@ -92,7 +113,7 @@ ask() { # question [y|n] -> true for yes; --yes takes the default
   fi
   { : </dev/tty; } 2>/dev/null || die "this step needs an answer and there is no terminal. Run again with --yes to accept the defaults."
   printf '    ?    %s %s ' "$1" "$hint" >/dev/tty
-  read -r a </dev/tty || a=""
+  read -r a </dev/tty || die "no answer given."
   case "${a:-$def}" in [Yy]*) return 0 ;; *) return 1 ;; esac
 }
 is_ipv4() {
@@ -101,21 +122,19 @@ is_ipv4() {
   for o in "${BASH_REMATCH[@]:1}"; do [ "$o" -le 255 ] || return 1; done
 }
 conf_get() { # the last line counts and quotes are dropped, as in torproxy-update.sh
-  sed -n "s/^[[:space:]]*$1=//p" "$CONF" 2>/dev/null | tail -1 | sed "s/[[:space:]]*\$//; s/^\"\(.*\)\"\$/\1/; s/^'\(.*\)'\$/\1/"
+  [ -f "$CONF" ] || return 0
+  sed -n "s/^[[:space:]]*$1=//p" "$CONF" | tail -1 | sed "s/[[:space:]]*\$//; s/^\"\(.*\)\"\$/\1/; s/^'\(.*\)'\$/\1/"
 }
 conf_set() { # KEY VALUE: replace the line, or its commented example, or append
-  local tmp
-  tmp=$(mktemp)
   K="$1" V="$2" awk '
     BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
     { line[NR] = $0
-      if (index($0, k "=") == 1) at = NR
+      if ($0 ~ "^[[:space:]]*" k "=") at = NR
       else if (!at && !c && index($0, "#" k "=") == 1) c = NR }
     END { if (!at) at = c
       for (i = 1; i <= NR; i++) print (i == at ? k "=" v : line[i])
-      if (!at) print k "=" v }' "$CONF" > "$tmp"
-  cat "$tmp" > "$CONF"
-  rm -f "$tmp"
+      if (!at) print k "=" v }' "$CONF" >"$TMP/conf"
+  cat "$TMP/conf" >"$CONF"
 }
 
 # ------------------------------------------------------------------- arguments
@@ -140,6 +159,7 @@ case "$(uname -m)" in
 esac
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 for f in deploy/stack.yml scripts/verify-image.sh deploy/pi-updater/torproxy-update.sh \
+  deploy/lan-firewall/torproxy-lan-firewall.sh deploy/lan-firewall/torproxy-lan-firewall.service \
   deploy/pi-updater/torproxy-update.service deploy/pi-updater/torproxy-update.timer deploy/pi-updater/torproxy-updater.env.example; do
   [ -f "$SRC/$f" ] || die "$SRC/$f is missing. Run this script from a clone of the repository."
 done
@@ -171,13 +191,11 @@ cosign_ok() {
 if ! cosign_ok; then
   note "cosign 3.x is not installed (it verifies the image signatures)."
   ask "Download cosign $COSIGN_VERSION from github.com/sigstore/cosign to /usr/local/bin?" || die "cosign 3.x is required."
-  t=$(mktemp -d)
-  curl -fsSL --retry 3 -o "$t/cosign" "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-$ARCH" ||
+  curl -fsSL --retry 3 -o "$TMP/cosign" "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-$ARCH" ||
     die "could not download cosign $COSIGN_VERSION."
-  echo "$(cosign_sha256 "$ARCH")  $t/cosign" | sha256sum -c - >/dev/null 2>&1 ||
+  echo "$(cosign_sha256 "$ARCH")  $TMP/cosign" | sha256sum -c - >/dev/null 2>&1 ||
     die "the downloaded cosign is not the $COSIGN_VERSION binary this installer pins (SHA-256 differs). Nothing was installed."
-  install -m 0755 "$t/cosign" /usr/local/bin/cosign
-  rm -rf "$t"
+  install -m 0755 "$TMP/cosign" /usr/local/bin/cosign
   hash -r
   cosign_ok || die "cosign was installed but does not report version 3 or newer."
 fi
@@ -185,16 +203,25 @@ ok "$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*/cosign /p'
 
 # ------------------------------------------------------------- find the proxy
 step "Looking for a running torproxy"
-label() { docker inspect -f "{{with index .Config.Labels \"$1\"}}{{.}}{{end}}" torproxy; }
+NAME=$(conf_get CONTAINER)
+NAME=${NAME:-torproxy}
+# ("container": the stack's network is called torproxy too.)
+old_json=$(docker container inspect "$NAME" 2>/dev/null) || old_json=""
+old() { jq -r "$@" <<<"$old_json"; } # [OPTION...] FILTER, on the running container
+# shellcheck disable=SC2016  # $l is jq's
+label() { old --arg l "$1" '.[0].Config.Labels[$l] // empty'; }
+by_hand='Move it by hand: "Moving from Portainer to a compose file" in deploy/pi-updater/README.md.'
 PLAN=new FILE=$DIR/compose.yaml PROJECT=torproxy TAG=latest
-OLD_IMAGE="" OLD_REF="" WAS_LAN=""
+OLD_IMAGE="" OLD_REF="" WAS_LAN="" STATE_VOL="" STATE_DIR_HOST=""
+# This host's address on the LAN: the one its default route uses.
+addr=$( (ip -4 route get 1.1.1.1 2>/dev/null || true) | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
 if [ "$(conf_get BACKEND)" = portainer ]; then
   # An updater set up for Portainer's API keeps working that way.
   PLAN=keep FILE=""
   ok "$CONF uses the Portainer backend; the stack is left as it is"
-elif docker inspect torproxy >/dev/null 2>&1; then
-  OLD_IMAGE=$(docker inspect -f '{{.Image}}' torproxy)
-  OLD_REF=$(docker inspect -f '{{.Config.Image}}' torproxy)
+elif [ -n "$old_json" ]; then
+  OLD_IMAGE=$(old '.[0].Image')
+  OLD_REF=$(old '.[0].Config.Image')
   [ "$(label dev.torproxy.variant)" != bridges ] || TAG=bridges
   p=$(label com.docker.compose.project)
   f=$(label com.docker.compose.project.config_files)
@@ -205,6 +232,12 @@ elif docker inspect torproxy >/dev/null 2>&1; then
     PLAN=keep FILE=$f PROJECT=$p
     refs=$(grep -v '^[[:space:]]*#' "$FILE" | grep -cE "$IMAGE@sha256:[0-9a-f]{64}" || true)
     [ "$refs" = 1 ] || die "$FILE runs torproxy but does not pin it as $IMAGE@sha256:<digest> exactly once, so the updater can't manage it. Pin the digest (see deploy/stack.yml), or remove the stack (docker compose down, without -v) and run this again."
+    # The updater runs "docker compose" exactly like this. Find out now, not at
+    # the next update, if the stack needs options it does not give (--env-file).
+    hash=$(docker compose -p "$PROJECT" -f "$FILE" config --hash "$(label com.docker.compose.service)" 2>"$TMP/err") ||
+      die "docker compose -p $PROJECT -f $FILE, which the updater runs, does not work: $(tail -n 1 "$TMP/err"). If the stack is started with other options (--env-file), put those settings in $(dirname "$FILE")/.env."
+    [ "${hash##* }" = "$(label com.docker.compose.config-hash)" ] ||
+      warn "$FILE (or its .env) does not describe the running container exactly; the next update will apply the differences."
     ok "compose project $PROJECT, file $FILE"
   else
     if [ -n "$p" ]; then
@@ -215,36 +248,51 @@ elif docker inspect torproxy >/dev/null 2>&1; then
       PLAN=replace
       note "It was started without compose (image $OLD_REF)."
     fi
-    mounts=$(docker inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' torproxy)
+    [ "$NAME" = torproxy ] || die "CONTAINER=$NAME in $CONF: only a container called torproxy can be moved. $by_hand"
+    [ "$(old '.[0].HostConfig.AutoRemove')" != true ] ||
+      die "this container was started with --rm: stopping it deletes it and its Tor state, so it could not be put back. Start it again without --rm, then run this again."
+    mounts=$(old '.[0].Mounts[].Destination')
     if grep -q '^/etc/arti/' <<<"$mounts"; then
-      die "this container mounts its own Arti configuration (bridges). Move it by hand: \"Moving from Portainer to a compose file\" in deploy/pi-updater/README.md."
+      die "this container mounts its own Arti configuration (bridges). $by_hand"
     fi
-    ips=$(docker inspect -f '{{range $p, $b := .HostConfig.PortBindings}}{{if eq (print $p) "9050/tcp"}}{{range $b}}{{if .HostIp}}{{println .HostIp}}{{else}}{{println "0.0.0.0"}}{{end}}{{end}}{{end}}{{end}}' torproxy)
-    WAS_LAN=$(printf '%s\n' "$ips" | grep -vE '^(127\.|::1$|$)' | head -1 || true)
-    vol=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/arti"}}{{.Name}}{{end}}{{end}}' torproxy)
+    # Every host address it listens on, loopback left out.
+    ips=$(old '[.[0].HostConfig.PortBindings["9050/tcp"][]? | if .HostIp == "" then "0.0.0.0" else .HostIp end | select(test("^127\\.|^::1$") | not)] | unique | .[]')
+    WAS_LAN=$(grep -xF -- "$addr" <<<"$ips" || sed -n 1p <<<"$ips")
+    vol=$(old '.[0].Mounts[] | select(.Destination == "/var/lib/arti") | if .Type == "volume" then .Name else .Source end')
     if [ -n "$p" ]; then
       others=$(docker ps -a --filter "label=com.docker.compose.project=$p" --format '{{.Names}}' | grep -vx torproxy | paste -sd' ' - || true)
-      [ -z "$others" ] || die "the stack \"$p\" also runs: $others. Move it by hand: \"Moving from Portainer to a compose file\" in deploy/pi-updater/README.md."
+      [ -z "$others" ] || die "the stack \"$p\" also runs: $others. $by_hand"
     fi
     # What this container has beyond deploy/stack.yml would be lost.
-    extra=$( {
-      docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' torproxy |
-        grep -vxF -f <(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$OLD_IMAGE"; echo ' ') | grep . | sed 's/=.*//; s/^/environment variable /' || true
-      docker inspect -f '{{range $n, $c := .NetworkSettings.Networks}}{{println $n}}{{end}}' torproxy |
-        grep -vxE "torproxy|bridge|${p}_default|" | sed 's/^/network /' || true
-      docker inspect -f '{{range $q, $b := .HostConfig.PortBindings}}{{println $q}}{{end}}' torproxy | grep -vxE '9050/tcp|' | sed 's/^/published port /' || true
-      grep -vxE '/var/lib/arti|' <<<"$mounts" | sed 's/^/mount /' || true
-    } )
+    img_env=$(docker image inspect "$OLD_IMAGE" 2>/dev/null | jq -c '.[0].Config.Env // []') || img_env='[]'
+    # shellcheck disable=SC2016  # the variables are jq's
+    extra=$(old --argjson img "$img_env" --arg net "${p}_default" '.[0]
+      | (((.Config.Env // []) - $img)[] | "environment variable " + (split("=")[0])),
+        (.NetworkSettings.Networks // {} | keys[] | select(. != "torproxy" and . != "bridge" and . != $net) | "network " + .),
+        (.HostConfig.PortBindings // {} | to_entries[] | .key as $c | (.value // [])[]
+          | select($c != "9050/tcp" or .HostPort != "9050") | "published port \(.HostIp):\(.HostPort) -> \($c)"),
+        (.Mounts[].Destination | select(. != "/var/lib/arti") | "mount " + .)')
+    more=$(grep -vxF -- "$WAS_LAN" <<<"$ips" || true)
+    [ -z "$more" ] || extra=$(printf '%s\n' "$extra" "${more//$'\n'/, }: port 9050 is kept on one LAN address only" | grep .)
     if [ -n "$extra" ]; then
       warn "this container has settings that deploy/stack.yml does not, and they would be lost:"
       printf '%s\n' "$extra" | sed 's/^/           /' >&2
-      ask "Continue without them?" n || die "left the running container alone. Move it by hand: \"Moving from Portainer to a compose file\" in deploy/pi-updater/README.md."
+      ask "Continue without them?" n || die "left the running container alone. $by_hand"
     fi
-    if [ "$vol" != "${PROJECT}_arti-data" ]; then
-      warn "its Tor state is in ${vol:-no named volume}, not ${PROJECT}_arti-data: the new container starts with new guards."
-    fi
+    # Keep the Tor state (guards) wherever it is.
+    case "$vol" in
+      "${PROJECT}_arti-data") ;;
+      "") warn "it keeps no Tor state: the new container starts with new guards." ;;
+      /*[!A-Za-z0-9/._-]*) die "its Tor state is in $vol, a path this installer can't write into a compose file. $by_hand" ;;
+      /*) STATE_DIR_HOST=$vol; note "Its Tor state in $vol is kept there." ;;
+      *) STATE_VOL=$vol; note "Its Tor state in the volume $vol is kept." ;;
+    esac
   fi
 else
+  f=$(conf_get COMPOSE_FILE)
+  if [ -f "$f" ] && [ "$f" != "$FILE" ]; then
+    die "$CONF names the stack in $f, but no container \"$NAME\" exists. Start it (docker compose -p $(conf_get COMPOSE_PROJECT) -f $f up -d) and run this again. For a new stack instead, remove $CONF first."
+  fi
   ok "none; a new stack will be installed in $DIR"
 fi
 if [ "$PLAN" = keep ]; then
@@ -252,16 +300,15 @@ if [ "$PLAN" = keep ]; then
 elif [ -e "$FILE" ]; then
   die "$FILE exists, but the running torproxy does not come from it. Start it (docker compose -p $PROJECT -f $FILE up -d) or move it away, then run this again."
 fi
-if [ "$PLAN" = new ]; then
-  busy=$(ss -Hlnt 'sport = :9050' 2>/dev/null || true)
-  [ -z "$busy" ] || die "port 9050 is already in use (sudo ss -lntp 'sport = :9050' shows by what). Stop that first."
-elif [ "$PLAN" != keep ]; then
+if [ "$PLAN" = replace ] && docker container inspect torproxy-replaced >/dev/null 2>&1; then
+  die "a container named torproxy-replaced is left from an earlier run that was cut short: it is the proxy that ran before that. Remove it if the current one works, then run this again."
+fi
+if [ "$PLAN" = replace ] || [ "$PLAN" = move ]; then
   ask "Move it to $FILE and run the newest verified image there?" || die "left the running container alone. Nothing was changed."
 fi
 
 # ----------------------------------------------------------------- LAN address
 if [ "$PLAN" != keep ]; then
-  addr=$( (ip -4 route get 1.1.1.1 2>/dev/null || true) | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
   if [ -z "$LAN_IP" ]; then
     LAN_IP=none
     if [ -n "$WAS_LAN" ]; then
@@ -277,11 +324,24 @@ if [ "$PLAN" != keep ]; then
     grep -qxF "$LAN_IP" <<<"$addrs" || die "$LAN_IP is not an address of this host."
     if ! { have systemctl && systemctl is-active -q torproxy-lan-firewall.service 2>/dev/null; }; then
       warn "deploy/lan-firewall/ is not active, so EVERY device that can reach $LAN_IP can use the proxy."
-      if [ -z "$WAS_LAN" ]; then
+      case "$WAS_LAN" in
+        "$LAN_IP" | 0.0.0.0 | ::) known=1 ;;   # reachable there today
+        *) known=0 ;;
+      esac
+      if [ "$known" = 0 ]; then
         ask "Publish on $LAN_IP without the allow-list?" n || die "install deploy/lan-firewall/ first (see its README), or run this without --lan-ip."
       fi
     fi
   fi
+  # Something else on port 9050 would stop the new container from starting, when
+  # the old one is already gone. (What the old one listens on becomes free.)
+  own=$(old '.[0].HostConfig.PortBindings["9050/tcp"][]? | select(.HostPort == "9050") | if .HostIp == "" then "0.0.0.0" else .HostIp end')
+  while read -r l; do
+    l=${l%:9050}
+    case "$l" in 127.0.0.1 | "$LAN_IP" | 0.0.0.0 | "*" | "[::]") ;; *) continue ;; esac
+    grep -qxF -e "$l" -e 0.0.0.0 -e :: <<<"$own" ||
+      die "port 9050 is already in use on $l (sudo ss -lntp 'sport = :9050' shows by what). Stop that first. Nothing was changed."
+  done < <(ss -Hlnt 'sport = :9050' 2>/dev/null | awk '{print $4}')
 fi
 
 # ------------------------------------------------------------ scripts, settings
@@ -305,6 +365,17 @@ if [ -n "$FILE" ]; then conf_set BACKEND compose; conf_set COMPOSE_FILE "$FILE";
 TAG=$(conf_get TAG)
 TAG=${TAG:-latest}
 ok "$UPDATER and $LIB/verify-image.sh"
+# The LAN firewall is installed by hand, so nothing else brings it up to date.
+fw=$SRC/deploy/lan-firewall/torproxy-lan-firewall
+if [ -e "$FIREWALL" ] && ! { cmp -s "$fw.sh" "$FIREWALL" && cmp -s "$fw.service" "$UNITS/torproxy-lan-firewall.service"; }; then
+  warn "the installed LAN firewall ($FIREWALL) is not the version in this checkout."
+  if ask "Update it and reload its rules?"; then
+    install -m 0755 "$fw.sh" "$FIREWALL"
+    install -m 0644 "$fw.service" "$UNITS/"
+    { systemctl daemon-reload && systemctl restart torproxy-lan-firewall.service; } ||
+      warn "it did not start: see journalctl -u torproxy-lan-firewall"
+  fi
+fi
 
 # ------------------------------------------------------------ new or moved stack
 if [ "$PLAN" != keep ]; then
@@ -314,17 +385,28 @@ if [ "$PLAN" != keep ]; then
   if [ -n "$OLD_IMAGE" ]; then
     old_digest=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$OLD_IMAGE" 2>/dev/null | sed -n "s|^$IMAGE@||p" | head -1 || true)
   fi
-  t=$(mktemp)
-  NOTIFY_URL="" PING_URL="" "$UPDATER" --vet ${old_digest:+"$old_digest"} >"$t" 2>&1 || { sed 's/^/    /' "$t" >&2; rm -f "$t"; die "the image was not accepted. The running container was not touched."; }
-  digest=$(sed -n 's/^vetted \(sha256:[0-9a-f]\{64\}\)$/\1/p' "$t")
-  rm -f "$t"
-  [ -n "$digest" ] || die "torproxy-update.sh --vet did not report a digest."
+  out=$("$UPDATER" --vet ${old_digest:+"$old_digest"} 2>&1) || out="$out"$'\n'"(refused)"
+  digest=$(sed -n '$s/^vetted \(sha256:[0-9a-f]\{64\}\)$/\1/p' <<<"$out")   # its last line
+  if [ -z "$digest" ]; then
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    die "the image was not accepted; the reason is above. The running container was not touched."
+  fi
   docker pull -q "$IMAGE@$digest" >/dev/null || die "could not pull $IMAGE@$digest. The running container was not touched."
   ok "$digest: signature, attestations and provenance verified"
 
   step "Starting it from $FILE"
-  install -d -m 0755 "$DIR"
+  owner=$DIR
+  [ -d "$DIR" ] || { owner=$(dirname "$DIR"); install -d -m 0755 "$DIR"; }
   sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$digest|" "$SRC/deploy/stack.yml" >"$FILE"
+  if [ -n "$STATE_VOL" ]; then
+    sed -i "s|^  arti-data:\$|  arti-data:\n    # The volume of the container that ran before: it holds Tor's guards.\n    name: $STATE_VOL\n    external: true|" "$FILE"
+  elif [ -n "$STATE_DIR_HOST" ]; then
+    sed -i "s|- arti-data:/var/lib/arti\$|- $STATE_DIR_HOST:/var/lib/arti|" "$FILE"
+  fi
+  # deploy/lan-firewall's BRIDGE rules match a fixed bridge name: keep it. (Compose
+  # would also have to recreate the network, which fails while others use it.)
+  bridge=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' torproxy 2>/dev/null) || bridge=""
+  [ -z "$bridge" ] || sed -i "s|^    # driver_opts:\$|    driver_opts:|; s|^    #   com.docker.network.bridge.name: .*|      com.docker.network.bridge.name: $bridge|" "$FILE"
   if [ "$LAN_IP" != none ]; then
     # shellcheck disable=SC2016  # the ${...} belongs to compose
     sed -i 's|^\( *\)# - "${TORPROXY_LAN_IP:|\1- "${TORPROXY_LAN_IP:|' "$FILE"
@@ -332,12 +414,15 @@ if [ "$PLAN" != keep ]; then
   fi
   touch "$DIR/.env"
   chmod 0600 "$DIR/.env"
-  sed -i '/^TORPROXY_LAN_IP=/d; /^COMPOSE_PROJECT_NAME=/d' "$DIR/.env"
+  # shellcheck disable=SC1003  # $a\ adds a missing newline at the end
+  sed -i -e '/^TORPROXY_LAN_IP=/d; /^COMPOSE_PROJECT_NAME=/d' -e '$a\' "$DIR/.env"
   echo "COMPOSE_PROJECT_NAME=$PROJECT" >>"$DIR/.env"
   [ "$LAN_IP" = none ] || echo "TORPROXY_LAN_IP=$LAN_IP" >>"$DIR/.env"
+  # Whoever manages the stacks folder (Arcane as uid 65532, say) can manage this one.
+  chown --reference="$owner" "$DIR" "$FILE" "$DIR/.env"
 
   up() { docker compose -p "$PROJECT" -f "$FILE" up -d 2>&1; }
-  undo() {
+  undo() { # called by "finish"
     case "$PLAN" in
       move)
         warn "putting the previous image back, in the same stack"
@@ -345,13 +430,17 @@ if [ "$PLAN" != keep ]; then
         ref=$(docker image inspect -f '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$OLD_IMAGE" 2>/dev/null || true)
         ref=${ref:-$OLD_IMAGE}
         sed -i "s|$IMAGE@$digest|$ref|" "$FILE"
-        up >/dev/null || warn "that failed too; redeploy the stack from its manager"
+        # and publish it where it was before, not where this run wanted it
+        if [ -n "$WAS_LAN" ]; then sed -i "s|^TORPROXY_LAN_IP=.*|TORPROXY_LAN_IP=$WAS_LAN|" "$DIR/.env"
+        else sed -i '/^ *- "\${TORPROXY_LAN_IP:/d' "$FILE"; fi
+        out=$(up) || { printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"; }
         mv "$FILE" "$FILE.failed"
         ;;
       replace)
         warn "putting the previous container back"
         docker compose -p "$PROJECT" -f "$FILE" down >/dev/null 2>&1 || true
-        docker rename torproxy-replaced torproxy && docker start torproxy >/dev/null || warn "that failed; the old container is \"torproxy-replaced\""
+        ! docker container inspect torproxy-replaced >/dev/null 2>&1 || docker rename torproxy-replaced torproxy
+        docker start torproxy >/dev/null || warn "that failed; look at: docker ps -a"
         mv "$FILE" "$FILE.failed"
         ;;
       new)
@@ -360,22 +449,21 @@ if [ "$PLAN" != keep ]; then
         ;;
     esac
   }
+  SWITCHING=1   # from here on, every way out of this script puts the old proxy back
   if [ "$PLAN" = replace ]; then
-    ! docker inspect torproxy-replaced >/dev/null 2>&1 || die "a container named torproxy-replaced is left from an earlier run; remove it first."
     docker stop torproxy >/dev/null
     docker rename torproxy torproxy-replaced
   fi
   if ! out=$(up); then
     printf '%s\n' "$out" | tail -5 | sed 's/^/    /' >&2
-    undo
     die "the container could not be started."
   fi
   note "waiting for it to reach the Tor network (a first start can take a few minutes)"
   if ! "$UPDATER" --check >/dev/null; then
     docker logs --tail 15 torproxy 2>&1 | sed 's/^/    /' >&2 || true
-    undo
     die "the new container did not reach the Tor network (its last log lines are above)."
   fi
+  SWITCHING=0
   ok "torproxy is running and reaches the Tor network"
   if [ "$PLAN" = replace ]; then docker rm torproxy-replaced >/dev/null; ok "old container removed"; fi
 fi
@@ -386,14 +474,19 @@ first_run() {
   "$UPDATER" 2>&1 | sed 's/^/    /' ||
     die "the updater did not finish; its message is above. The timer was not changed. After fixing it, run this again."
 }
-# An image that is due replaces the running container: ask first.
-due=$("$UPDATER" --dry-run 2>&1) || { printf '%s\n' "$due" | sed 's/^/    /' >&2; die "the updater's check failed; its message is above. The timer was not changed."; }
-if [ "$(conf_get MODE)" != notify ] && [[ "$due" == *"verified update available"* ]]; then
-  printf '%s\n' "$due" | sed 's/^/    /'
-  if ask "Install it now? (the proxy restarts; it goes back to the current image if the new one does not work)"; then first_run
-  else note "not now; the daily timer will install it"; fi
-else
+# An image that is due replaces the running container: ask first. (Each check
+# verifies every signature again, so skip it when there is nothing to ask.)
+if [ "$PLAN" != keep ] || [ "$YES" = 1 ] || [ "$(conf_get MODE)" = notify ]; then
   first_run
+else
+  due=$("$UPDATER" --dry-run 2>&1) || { printf '%s\n' "$due" | sed 's/^/    /' >&2; die "the updater's check failed; its message is above. The timer was not changed."; }
+  if [[ "$due" == *"verified update available"* ]]; then
+    printf '%s\n' "$due" | sed 's/^/    /'
+    if ask "Install it now? (the proxy restarts; it goes back to the current image if the new one does not work)"; then first_run
+    else note "not now; the daily timer will install it"; fi
+  else
+    first_run
+  fi
 fi
 
 # ----------------------------------------------------------------------- timer
@@ -407,7 +500,8 @@ if [ "$TIMER" = 1 ] && [ -d /run/systemd/system ]; then
     "" | /opt/stacks/*) rm -f "$drop/compose-dir.conf" ;;
     *)
       install -d "$drop"
-      printf '[Service]\nReadWritePaths="%s"\n' "$(dirname "$real")" >"$drop/compose-dir.conf"
+      dir=$(dirname "$real")
+      printf '[Service]\nReadWritePaths="%s"\n' "${dir//%/%%}" >"$drop/compose-dir.conf"   # %: systemd's specifiers
       case "$real" in /home/* | /root/*) printf 'ProtectHome=no\n' >>"$drop/compose-dir.conf" ;; esac
       ;;
   esac
