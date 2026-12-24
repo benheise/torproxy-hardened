@@ -23,7 +23,8 @@
 # from the commit that each index records, from this clone's history, so the
 # clone must be a full one (fetch-depth: 0), and from the signed scan times. If
 # the image that would stay can't be verified, `release` fails, and `promote`
-# leaves that tag alone and warns.
+# leaves that tag alone and warns. Where a tag points is what the registry says:
+# a wrong "not found" for the tag, or the answer of an hour ago, looks like a true one.
 # (The sha-<commit> tag is at whatever run of that commit published last.)
 #
 # Env: IMAGE (registry/name, no tag), SHA (commit), SOURCE (repository URL),

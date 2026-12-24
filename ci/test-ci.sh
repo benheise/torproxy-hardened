@@ -138,6 +138,7 @@ case $3 in
         *) images+=("${1#*@}") ;;
       esac; shift
     done
+    (( ${#tags[@]} )) || { echo "ERROR: can'"'"'t push with no tags specified, please set --tag or --dry-run" >&2; exit 1; }
     digest=${images[0]}
     if [[ "$notes" != {} ]]; then
       [[ ! -e "$T/other-image" ]] || images[1]=$(cat "$T/other-image")
@@ -227,7 +228,7 @@ moving() { # promote|release
   case_of "the current one can't be verified (later commit)"; image current 3 20; image old 1 21; rm "$T/signed/$current"; now "$current"; publish "$cmd" "$old"; expect "$unsure" "could not verify $current"; claim "the tag" at "$current"
   case_of "the current one names no commit of this clone"; image current 5 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 1 "'${commit[5]}' is not a commit in this clone"; claim "the tag" at "$current"
   case_of "the current one is from another branch"; image current 4 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 1 "neither of their commits ${commit[4]} and ${commit[3]} follows from the other"; claim "the tag" at "$current"
-  case_of "the registry does not say where the tag points"; image current 3 20; image new 3 21; now "$current"; touch "$T/no-registry"; publish "$cmd" "$new"; expect 1 "could not read where registry/torproxy:$t points"
+  case_of "the registry does not say where the tag points"; image current 3 20; image new 3 21; now "$current"; touch "$T/no-registry"; publish "$cmd" "$new"; expect 1 "could not read where registry/torproxy:$t points" "connection refused"
   case_of "the registry knows the tag, but not its index"; image current 3 21; image old 3 20; now "$current"; rm "$T/blobs/$current"; publish "$cmd" "$old"; expect 1 "could not read where registry/torproxy:$t points"; claim "the tag" at "$current"
   publish ALLOW_ROLLBACK=1 "$cmd" "$old"; name+=", ALLOW_ROLLBACK=1"; expect 0 "$t -> $old"; claim "the tag" at "$old"
   case_of "the registry answers with another index"; image current 3 21; image new 3 20; image old 1 19; now "$current"; echo "$old" > "$T/instead-$current"; publish "$cmd" "$new"; expect 1 "with something else"; claim "the tag" at "$current"
