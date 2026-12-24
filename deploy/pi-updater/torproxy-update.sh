@@ -20,10 +20,11 @@
 #      cosign signature, SBOM and vulnerability attestations and GitHub build
 #      provenance, all made by this repository's build workflow on main;
 #   4. refuses a rollback: the new image's signed scan time must be later
-#      than the newest one this host has deployed. A valid signature only
-#      proves an image was built by the pipeline at some point, so without
-#      this check a registry or tag compromise could move `latest` back to an
-#      old, signed, vulnerable image and this updater would install it;
+#      than the newest one this host has deployed (by this script, or by hand
+#      as this script finds it running). A valid signature only proves an image
+#      was built by the pipeline at some point, so without this check a registry
+#      or tag compromise could move `latest` back to an old, signed, vulnerable
+#      image and this updater would install it;
 #      When the running image has no scan time that verifies, the new one must
 #      be at most 21 days old instead.
 #      The image must also be the variant this deployment follows (default
@@ -142,16 +143,22 @@ FIRST_IMAGE_DAYS=21
 
 # --- messages and the way out -------------------------------------------------
 log() { echo "torproxy-update: $*"; }
+send() { # URL CURL-OPTION...
+  # Whoever knows such a URL can use it, and every local user can read a command
+  # line, so it goes in as a line of curl's configuration.
+  local url=${1//\\/\\\\}
+  printf 'url = "%s"\n' "${url//\"/\\\"}" | curl -fsS --max-time 20 -o /dev/null -K - "${@:2}"
+}
 notify() {
   log "$*"
   if (( ! quiet )) && [[ -n "${NOTIFY_URL:-}" ]]; then
-    curl -fsS --max-time 20 -d "torproxy-update: $*" "$NOTIFY_URL" >/dev/null || log "notification failed"
+    send "$NOTIFY_URL" -d "torproxy-update: $*" || log "notification failed"
   fi
 }
 die() { trap - ERR; notify "ERROR: $*"; exit 1; }
 ping_url() { # [/fail]
   if (( ! quiet )) && [[ -n "${PING_URL:-}" ]]; then
-    curl -fsS --max-time 20 --retry 2 -o /dev/null "${PING_URL%/}${1:-}" 2>/dev/null || log "could not reach PING_URL"
+    send "${PING_URL%/}${1:-}" --retry 2 2>/dev/null || log "could not reach PING_URL"
   fi
 }
 work=""
@@ -212,7 +219,7 @@ finish() { # nothing (more) to install in this run; the proxy has to work all th
 
 # --- state --------------------------------------------------------------------
 { mkdir -p "$STATE_DIR" && [[ -w "$STATE_DIR" ]]; } || die "cannot write $STATE_DIR (this needs root)"
-state=$STATE_DIR/deployed-$CONTAINER    # "<epoch> <digest>" of the newest image deployed
+state=$STATE_DIR/deployed-$CONTAINER    # "<epoch> <digest> [<digest>]": the newest image deployed, and one that is not newer
 previous=$STATE_DIR/previous-$CONTAINER # digest before that; its image is kept for a manual rollback
 skip=$STATE_DIR/skip-$CONTAINER         # digest that failed here
 checked=$STATE_DIR/checked-$CONTAINER   # "<epoch of its first scan> <digest>" of an image that passed steps 3 and 4
@@ -224,9 +231,10 @@ exec 9>"$STATE_DIR/lock-$CONTAINER"
 flock -n 9 || { log "another run is in progress; nothing done"; quiet=1; exit 0; }
 work=$(mktemp -d)
 
-put() { # FILE TEXT: in one step, so a power loss leaves the old text or the new one
-  { echo "$2" > "$1.tmp" && sync "$1.tmp" && mv "$1.tmp" "$1"; } || die "cannot write $1"
+try_put() { # FILE TEXT: in one step, so a power loss leaves the old text or the new one
+  echo "$2" > "$1.tmp" && sync "$1.tmp" && mv "$1.tmp" "$1"
 }
+put() { try_put "$@" || die "cannot write $1"; }
 # Send a standing message at most once per VALUE, so a daily timer does not
 # repeat it every day; it still goes to the log.
 told() { cat "$STATE_DIR/told-$1-$CONTAINER" 2>/dev/null || true; } # KEY
@@ -242,7 +250,7 @@ case $BACKEND in
   none) ;;
   compose)
     [[ -f "$COMPOSE_FILE" ]] || die "no compose file at $COMPOSE_FILE"
-    deployment=$COMPOSE_FILE redeploy="docker compose -p $COMPOSE_PROJECT -f $COMPOSE_FILE up -d, or from its manager"
+    deployment=$COMPOSE_FILE redeploy="docker compose -p $COMPOSE_PROJECT -f $COMPOSE_FILE up -d --force-recreate, or from its manager"
     read_file() { cat "$COMPOSE_FILE"; }
     write_and_deploy() { # NEW-CONTENT
       # Every step is chained: callers test the result, which turns set -e off
@@ -250,12 +258,14 @@ case $BACKEND in
       # manager such as Arcane may need to keep editing it). The saved copy is
       # complete before the original changes: a failed write puts it back, and
       # step 0 does after a power loss.
-      cp -p "$COMPOSE_FILE" "$COMPOSE_FILE.previous.tmp" \
-        && sync "$COMPOSE_FILE.previous.tmp" \
-        && mv "$COMPOSE_FILE.previous.tmp" "$COMPOSE_FILE.previous" || return 1
-      if ! { printf '%s\n' "$1" > "$COMPOSE_FILE" && sync "$COMPOSE_FILE"; }; then
-        cat "$COMPOSE_FILE.previous" > "$COMPOSE_FILE"
-        return 1
+      if [[ "$1" != "$(read_file)" ]]; then
+        cp -p "$COMPOSE_FILE" "$COMPOSE_FILE.previous.tmp" \
+          && sync "$COMPOSE_FILE.previous.tmp" \
+          && mv "$COMPOSE_FILE.previous.tmp" "$COMPOSE_FILE.previous" || return 1
+        if ! { printf '%s\n' "$1" > "$COMPOSE_FILE" && sync "$COMPOSE_FILE"; }; then
+          cat "$COMPOSE_FILE.previous" > "$COMPOSE_FILE"
+          return 1
+        fi
       fi
       docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" up -d >/dev/null
     }
@@ -300,8 +310,13 @@ pinned_digest() { # COMPOSE-TEXT; fails unless it has exactly one reference
   echo "${refs[0]#*@}"
 }
 switch() { # FROM TO: put the TO digest in the deployment and redeploy
-  local text
+  local text half
   text=$(read_file) || return 1
+  # Compose makes the new container as <id>_$CONTAINER, removes the old one and
+  # renames the new one. Cut short in between, it never does the rest by itself.
+  for half in $(docker ps -aq --filter "name=^[0-9a-f]{12}_$CONTAINER\$"); do
+    docker rename "$half" "$CONTAINER" 2>/dev/null || docker rm -f "$half" >/dev/null || return 1
+  done
   write_and_deploy "${text//"$IMAGE@$1"/"$IMAGE@$2"}"
 }
 
@@ -361,15 +376,15 @@ roll_back() { # SCAN-TIME NEW OLD REASON [failed|refused]; never returns
   log "$2 $4; rolling back to $3"
   # Until the old image is back the marker stays, so a run cut short here is
   # picked up again, and it says what is known about the new image.
-  put "$pending" "$1 $2 $3 $how"
+  try_put "$pending" "$1 $2 $3 $how" || log "cannot write $pending; rolling back all the same"
   switch "$2" "$3" || die "$2 $4 AND the rollback to $3 failed; look at the deployment now"
   if ! wait_until "$HEALTH_TIMEOUT" runs_and_works "$3"; then
     outcome="which does not reach Tor either. That points at the network or Tor, so the update will be tried again"
   elif [[ "$how" == refused ]]; then
     outcome="which works. The new image never ran here, so the update will be tried again"
   else
-    put "$skip" "$2"
     outcome="which works. The new image will not be tried again on this host (delete $skip to retry it)"
+    try_put "$skip" "$2" || outcome="which works. The new image will be tried again, because $skip can't be written"
   fi
   rm -f "$pending"
   docker image rm "$IMAGE@$2" >/dev/null 2>&1 || true
@@ -424,18 +439,25 @@ else
   fi
 fi
 
-# The newest image this host has deployed: from the state file, or, on the
-# first run, from the running image's own attestations.
-floor=0 newest=""
+# The newest image this host has deployed: from the state file, and from the
+# running image's own attestations when that one is not in there (on the first
+# run, and when it was deployed by hand).
+floor=0 newest="" older="" undated=0
 if [[ -s "$state" ]]; then
-  read -r floor newest _ < "$state" || true
+  read -r floor newest older _ < "$state" || true
   [[ "$floor" =~ ^[0-9]+$ ]] || die "corrupt state file $state"
-elif [[ -n "$have" ]] && times=$(signed_times "$have"); then
-  floor=${times% *}
-  (( dry_run )) || put "$state" "$floor $have"
-else
-  log "no signed scan time for the running image (${have:-none}); accepting only an image at most $FIRST_IMAGE_DAYS days old"
+elif [[ -z "$have" ]]; then
+  undated=1
 fi
+if [[ -n "$have" && "$have" != "$newest" && "$have" != "$older" ]]; then
+  if times=$(signed_times "$have"); then
+    if (( ${times% *} > floor )); then floor=${times% *} older=$newest newest=$have; else older=$have; fi
+    (( dry_run )) || put "$state" "$floor $newest${older:+ $older}"
+  else
+    undated=1
+  fi
+fi
+(( ! undated )) || log "no signed scan time for the running image (${have:-none}); accepting only an image at most $FIRST_IMAGE_DAYS days old"
 
 now_s=$(date -u +%s)
 if (( STALE_DAYS > 0 && floor > 0 )); then
@@ -501,8 +523,8 @@ got_variant=$(docker buildx imagetools inspect "$IMAGE@$want" --format '{{json .
   || die "$IMAGE@$want is the '${got_variant:-unlabelled}' variant, but this deployment follows '$VARIANT'; the deployment was not changed"
 
 # 4. Never go backwards.
-if (( floor == 0 && cand < now_s - FIRST_IMAGE_DAYS * 86400 )) && [[ "${ALLOW_ROLLBACK:-0}" != 1 ]]; then
-  die "REFUSING $want: it was scanned $(date -u -d "@$cand" +%F), more than $FIRST_IMAGE_DAYS days ago, and this host has no newer image on record to compare it with. The tag may have been moved back, or the pipeline has stopped (set ALLOW_ROLLBACK=1 to accept it)"
+if (( undated && cand < now_s - FIRST_IMAGE_DAYS * 86400 )) && [[ "${ALLOW_ROLLBACK:-0}" != 1 ]]; then
+  die "REFUSING $want: it was scanned $(date -u -d "@$cand" +%F), more than $FIRST_IMAGE_DAYS days ago, and there is no signed scan time of a running image to compare it with. The tag may have been moved back, or the pipeline has stopped (set ALLOW_ROLLBACK=1 to accept it)"
 fi
 # (--vet accepts the image this host already runs: a stack that only moves)
 if (( floor > 0 && cand <= floor )) && ! { (( vet )) && [[ "$newest" == "$want" || "$have" == "$want" ]]; } && [[ "${ALLOW_ROLLBACK:-0}" != 1 ]]; then

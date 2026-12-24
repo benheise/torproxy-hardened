@@ -14,9 +14,11 @@ img=ghcr.io/benheise/torproxy-hardened
 
 mkdir "$top/bin"
 # Stand-in docker. State in $T: tag, running, variant, calls, bad (digests that
-# never work). A file that exists makes that thing fail: down (nothing reaches
-# Tor), no-daemon, no-registry, no-labels, no-pull. "refused" and "broken" hold
-# a digest whose container can't be made, or is made but does not start.
+# never work), half (the image of a container that Compose left half made: as
+# long as it is there, "up" changes nothing). A file that exists makes that thing
+# fail: down (nothing reaches Tor), no-daemon, no-registry, no-labels, no-pull.
+# "refused" and "broken" hold a digest whose container can't be made, or is made
+# but does not start; "ignored" one that a manager says it deployed, but did not.
 cat > "$top/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$T/calls"
@@ -35,7 +37,12 @@ case "$*" in
     running ;;
   exec*healthcheck) [[ ! -e "$T/down" ]] && ! grep -qF "$(running | cut -d@ -f2)" "$T/bad" ;;
   pull*) fails no-pull "Error response from daemon: unexpected EOF" ;;
-  compose*up*) exec "$T/../deploy" ;;
+  compose*up*) [[ ! -s "$T/half" ]] || exit 0; exec "$T/../deploy" ;;
+  "ps -aq --filter name=^[0-9a-f]{12}_torproxy$") [[ ! -s "$T/half" ]] || echo 0123456789ab ;;
+  "rename 0123456789ab torproxy")
+    [[ ! -s "$T/running" ]] || { echo "Error response from daemon: Conflict. The container name is already in use" >&2; exit 1; }
+    mv "$T/half" "$T/running" ;;
+  "rm -f 0123456789ab") rm "$T/half" ;;
   "image rm"*) ;;
   *) echo "stub docker: unexpected: $*" >&2; exit 99 ;;
 esac
@@ -45,15 +52,18 @@ cat > "$top/deploy" <<'STUB'
 #!/usr/bin/env bash
 new=$(grep -v '^ *#' "$T/compose.yaml" | grep -oE 'ghcr.io/[^ ]+@sha256:[0-9a-f]{64}')
 grep -qsF "${new#*@}" "$T/refused" && { echo "stub: no container for you" >&2; exit 1; }
+grep -qsF "${new#*@}" "$T/ignored" && exit 0
 echo "$new" > "$T/running"
 grep -qsF "${new#*@}" "$T/broken" && { echo "stub: it does not start" >&2; exit 1; }
 [[ ! -e "$T/kill" ]] || { rm "$T/kill"; kill -9 "$PPID"; }
+[[ ! -e "$T/fill-disk" ]] || mv "$T/fill-disk" "$T/no-write"
 exit 0
 STUB
 # curl: a notification, a ping, or Portainer's API at http://portainer.
 cat > "$top/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 url=${*: -1}
+[[ " $* " != *" -K - "* ]] || url=$(sed -n 's/^url = "\(.*\)"$/\1/p')
 echo "$url | $*" >> "$T/http"
 [[ ! -e "$T/no-http" ]] || { echo "curl: (7) Failed to connect to server" >&2; exit 7; }
 case $url in
@@ -67,7 +77,8 @@ case $url in
 esac
 STUB
 printf '#!/bin/sh\nexec /bin/sleep 0.05\n' > "$top/bin/sleep"
-printf '#!/bin/sh\n[ "$1" != "$(cat "$T/no-write" 2>/dev/null)" ] || { echo "sync: $1: No space left on device" >&2; exit 1; }\nexec /bin/sync "$@"\n' > "$top/bin/sync"
+# no-write lists files that can't be written; fill-disk becomes that list once an image was deployed.
+printf '#!/bin/sh\n! grep -qsxF "$1" "$T/no-write" || { echo "sync: $1: No space left on device" >&2; exit 1; }\nexec /bin/sync "$@"\n' > "$top/bin/sync"
 # verify-image.sh: writes the scan times in scan-<x>, or for amd64 scan-<x>-amd64.
 cat > "$top/verify" <<'STUB'
 #!/usr/bin/env bash
@@ -95,7 +106,7 @@ start() { # NAME: a fresh deployment on A, tag at B
 updater() { # [VAR=VALUE...] [--FLAG [ARGUMENT]]
   local env=()
   while [[ $# -gt 0 && "$1" != --* ]]; do env+=("$1"); shift; done
-  exec env PATH="$top/bin:$PATH" TMPDIR="$T" CONFIG="$T/conf" STATE_DIR="$T/state" VERIFY_SCRIPT="$top/verify" "${env[@]}" "$script" "$@"
+  exec env --default-signal=TERM,HUP PATH="$top/bin:$PATH" TMPDIR="$T" CONFIG="$T/conf" STATE_DIR="$T/state" VERIFY_SCRIPT="$top/verify" "${env[@]}" "$script" "$@"
 }
 run() { rc=0; out=$(updater "$@" 2>&1) || rc=$?; } # sets rc and out
 expect() { # RC PINNED-DIGEST TEXT
@@ -146,8 +157,17 @@ refusals() {
 
   start "moved-back tag is refused"; echo "$C" > "$T/tag"; run; expect 1 "$A" "REFUSING ROLLBACK"
   run ALLOW_ROLLBACK=1; expect 0 "$C" "updated to"
-  claim "an accepted rollback does not lower the floor" grep -q "$A" "$T/state/deployed-torproxy"
+  claim "an accepted rollback does not lower the floor" grep -q "^[0-9]* $A" "$T/state/deployed-torproxy"
+  run; n=$(verified "$C"); run; expect 0 "$C" "up to date"; claim "and is not verified again every day" test "$(verified "$C")" = "$n"
 
+  start "an image installed by hand counts too"; echo "$A" > "$T/tag"; run
+  sed -i "s/$A/$B/" "$T/compose.yaml"; echo "$img@$B" > "$T/running"; echo "$C" > "$T/tag"; ago "7 days" > "$T/scan-c"
+  run --dry-run; expect 1 "$B" "REFUSING ROLLBACK"; run; expect 1 "$B" "REFUSING ROLLBACK"
+  start "also when it has no scan time that verifies"; echo "$A" > "$T/tag"; run
+  sed -i "s/$A/$B/" "$T/compose.yaml"; echo "$img@$B" > "$T/running"; echo "$C" > "$T/tag"; : > "$T/scan-b"; ago "30 days" > "$T/scan-a"; ago "25 days" > "$T/scan-c"
+  sed -i "s/^[0-9]*/$(date -d "$(cat "$T/scan-a")" +%s)/" "$T/state/deployed-torproxy"; run; expect 1 "$B" "more than 21 days ago"
+
+  start "an image scanned at the same time is not newer"; echo "$C" > "$T/tag"; cp "$T/scan-a" "$T/scan-c"; run; expect 1 "$A" "REFUSING ROLLBACK"
   start "a fresh image for another platform does not vouch for an old one"
   echo "$C" > "$T/tag"; ago "60 days" > "$T/scan-c"; ago "3 days" > "$T/scan-c-amd64"; run; expect 1 "$A" "REFUSING ROLLBACK"
 
@@ -193,6 +213,7 @@ waiting() {
   start "young image waits"; ago "5 hours" > "$T/scan-b"; run; expect 0 "$A" "only 5 h old"
   run; expect 0 "$A" "only 5 h old"; claim "without verifying it again every day" test "$(verified "$B")" = 1
   run MIN_RELEASE_AGE_HOURS=0; expect 0 "$B" "updated to"; claim "but again before installing it" test "$(verified "$B")" = 2
+  start "also when one platform's image is older"; ago "5 hours" > "$T/scan-b-amd64"; run; expect 0 "$A" "only 5 h old"
   start "a rebuild with the same digest does not restart the wait"; ago "50 hours" "3 hours" > "$T/scan-b"; run; expect 0 "$B" "updated to"
 
   start "scan time in the future is refused"; date -u -d "2 days" +%FT%TZ > "$T/scan-b"; run; expect 1 "$A" "in the future"
@@ -223,6 +244,10 @@ rollbacks() {
   claim "$name" sent "AND the rollback to $A failed"
   rm "$T/refused"; run; expect 1 "$A" "rolled back to $A, which works"
 
+  start "a disk that fills up does not keep a bad image"; echo "$B" > "$T/bad"
+  printf '%s\n' "$T/state/pending-torproxy.tmp" "$T/state/skip-torproxy.tmp" > "$T/fill-disk"; run; expect 1 "$A" "rolled back to $A, which works"
+  claim "and says that it will be back" sent "will be tried again, because"
+
   start "outage during the update does not blame the image"
   printf '%s\n%s\n' "$A" "$B" > "$T/bad"; run FORCE=1; expect 1 "$A" "does not reach Tor either"
   : > "$T/bad"; run; expect 0 "$B" "updated to"
@@ -231,9 +256,13 @@ rollbacks() {
   claim "without blaming an image that never ran" sent "will be tried again"
   rm "$T/refused"; run; expect 0 "$B" "updated to"
 
+  start "a deployment that does nothing is noticed"; echo "$B" > "$T/ignored"; run; expect 1 "$A" "did not reach the Tor network within 1s"
+  claim "without blaming the image" sent "will be tried again"
+
   start "failed pull changes nothing"; touch "$T/no-pull"; run; expect 1 "$A" "cannot pull"
   claim "compose was not called" absent '^compose' "$T/calls"
-  start "a compose file that can't be written is put back"; echo "$T/compose.yaml" > "$T/no-write"; run; expect 1 "$A" "could not be deployed"
+  start "a compose file that can't be written is put back"; echo "$T/compose.yaml" > "$T/no-write"; run; expect 1 "$A" "could not be deployed; rolled back to $A, which works"
+  start "nothing is written without a saved copy"; echo "$T/compose.yaml.previous.tmp" > "$T/no-write"; run; expect 1 "$A" "could not be deployed; rolled back to $A, which works"
   if [[ $EUID != 0 ]]; then # (root can write anywhere)
     start "a compose file it may not write stops it first"; chmod a-w "$T/compose.yaml"; run; expect 1 "$A" "cannot write $T/compose.yaml"
   fi
@@ -253,13 +282,22 @@ cut_short() {
   echo "$(date -d "$(cat "$T/scan-b")" +%s) $B" > "$T/state/deployed-torproxy.tmp"; touch "$T/down"; run; expect 1 "$A" "does not reach Tor either"
   rm "$T/down"; run; expect 0 "$B" "updated to"
 
-  start "stopped while it waits for the new image: next run finishes"; echo "$B" > "$T/bad"
-  (updater HEALTH_TIMEOUT=30 > "$T/out" 2>&1) & pid=$!
-  until grep -q '^compose' "$T/calls"; do /bin/sleep 0.05; done
-  kill -TERM "$pid"; rc=0; wait "$pid" || rc=$?; out=$(cat "$T/out")
-  expect 1 "$B" "stopped before it finished"
-  claim "says so" sent "stopped before it finished"
-  : > "$T/bad"; run; expect 0 "$B" "cut short before its checks"
+  # Compose, killed between two steps: the new container is there under another name.
+  start "a swap killed before the old container went is done again"; echo "1 $B $A" > "$T/state/pending-torproxy"; sed -i "s/$A/$B/" "$T/compose.yaml"
+  echo "$img@$B" > "$T/half"; run; expect 0 "$B" "cut short before its checks"
+  start "a swap killed after the old container went is finished"; echo "1 $B $A failed" > "$T/state/pending-torproxy"
+  : > "$T/running"; echo "$img@$A" > "$T/half"; run; expect 1 "$A" "rolled back to $A, which works"
+  claim "with the container it made, which may hold a volume without a name" absent '^rm ' "$T/calls"
+
+  for signal in TERM HUP; do
+    start "stopped by SIG$signal while it waits for the new image: next run finishes"; echo "$B" > "$T/bad"
+    (updater HEALTH_TIMEOUT=30 > "$T/out" 2>&1) & pid=$!
+    until grep -q '^compose' "$T/calls"; do /bin/sleep 0.05; done
+    kill "-$signal" "$pid"; rc=0; wait "$pid" || rc=$?; out=$(cat "$T/out")
+    expect 1 "$B" "stopped before it finished"
+    claim "says so" sent "stopped before it finished"
+    : > "$T/bad"; run; expect 0 "$B" "cut short before its checks"
+  done
 }
 state() {
   start "torn compose file is restored"; run; cp "$T/compose.yaml.previous" "$T/saved"
@@ -283,6 +321,8 @@ state() {
   ago "40 days" "1 day" > "$T/scan-a"; rm "$T/state/told-stale-torproxy"; run
   claim "a fresh scan of the same digest clears it" test "$(cut -d' ' -f1 "$T/state/deployed-torproxy")" -gt "$(date -d '2 days ago' +%s)"
 
+  start "a failure without a message of its own is reported too"; run TMPDIR=/nowhere; expect 1 "$A" "unexpected failure at line"; claim "by message" sent "unexpected failure"
+
   start "two references are refused"; printf '  other:\n    image: %s@%s\n' "$img" "$C" >> "$T/compose.yaml"; run
   claim "$name" says "exactly one"
 
@@ -295,6 +335,8 @@ state() {
 
   start "messages that can't be sent don't stop an update"; touch "$T/no-http"; run; expect 0 "$B" "notification failed"
   claim "and are logged" says "could not reach PING_URL"
+  start "whoever can list processes does not see the URLs"; run 'NOTIFY_URL=http://notify/a"b\c'; expect 0 "$B" "updated to"
+  claim "$name" absent '|.*http://' "$T/http"; claim "and they arrive as they were" grep -qF 'http://notify/a\"b\\c |' "$T/http"
 }
 on_portainer() { start "portainer: $1"; printf 'BACKEND=portainer\nPORTAINER_URL=http://portainer\nPORTAINER_API_KEY=ptr_secret\n' >> "$T/conf"; }
 portainer() {
