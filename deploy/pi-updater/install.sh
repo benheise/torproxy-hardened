@@ -78,25 +78,28 @@ done
 
 # (-E: also in functions. A failure in a subshell is reported once, by its caller.)
 trap '[ "$BASHPID" != "$$" ] || printf "\nSTOPPED: unexpected error at line %s of install.sh (command: %s)\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
-TMP=$(mktemp -d)
+TMP=""
 SWITCHING=0   # 1 while the old proxy is down and the new one has not worked yet
 # Every way out of this script ends here: the end, "die", a failed command,
 # Ctrl-C, a closed SSH session. A switch that was not completed is undone.
 finish() {
   local rc=$?
+  trap '' INT TERM HUP PIPE   # not to be stopped, also without a terminal to write to
   trap - ERR
   if [ "$SWITCHING" = 1 ]; then
     set +e
-    trap '' INT TERM HUP PIPE   # finish this, also without a terminal to write to
+    # (Docker's client listens for Ctrl-C itself: keep it out of the terminal's reach.)
+    if setsid -w true 2>/dev/null; then docker() { setsid -w docker "$@"; }; fi
     undo
   fi
-  rm -rf "$TMP"
+  [ -z "$TMP" ] || rm -rf "$TMP"
   exit "$rc"
 }
 trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+stopped() { trap '' INT TERM HUP PIPE; exit "$1"; }   # a second Ctrl-C must not stop "finish"
+trap 'stopped 130' INT
+trap 'stopped 143' TERM
+trap 'stopped 129' HUP
 n=0
 step() { n=$((n + 1)); printf '\n[%d] %s\n' "$n" "$*"; }
 ok() { printf '    ok   %s\n' "$*"; }
@@ -152,6 +155,7 @@ done
 
 [ "$(uname -s)" = Linux ] || die "this installer is for Linux."
 if [ "$(id -u)" -ne 0 ]; then exec sudo bash "$0" "${args[@]}"; fi
+TMP=$(mktemp -d)
 case "$(uname -m)" in
   aarch64 | arm64) ARCH=arm64 ;;
   x86_64) ARCH=amd64 ;;
@@ -212,7 +216,7 @@ old() { jq -r "$@" <<<"$old_json"; } # [OPTION...] FILTER, on the running contai
 label() { old --arg l "$1" '.[0].Config.Labels[$l] // empty'; }
 by_hand='Move it by hand: "Moving from Portainer to a compose file" in deploy/pi-updater/README.md.'
 PLAN=new FILE=$DIR/compose.yaml PROJECT=torproxy TAG=latest
-OLD_IMAGE="" OLD_REF="" WAS_LAN="" STATE_VOL="" STATE_DIR_HOST=""
+OLD_IMAGE="" OLD_REF="" OLD_PORTS="" WAS_LAN="" STATE_VOL="" STATE_DIR_HOST=""
 # This host's address on the LAN: the one its default route uses.
 addr=$( (ip -4 route get 1.1.1.1 2>/dev/null || true) | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
 if [ "$(conf_get BACKEND)" = portainer ]; then
@@ -255,6 +259,9 @@ elif [ -n "$old_json" ]; then
     if grep -q '^/etc/arti/' <<<"$mounts"; then
       die "this container mounts its own Arti configuration (bridges). $by_hand"
     fi
+    # Its published ports, as a list for a compose file (JSON is YAML too).
+    OLD_PORTS=$(old -c '[.[0].HostConfig.PortBindings // {} | to_entries[] | (.key | split("/")) as [$port, $proto] | (.value // [])[]
+      | {target: ($port | tonumber), protocol: $proto, published: .HostPort, host_ip: .HostIp} | with_entries(select(.value != ""))]')
     # Every host address it listens on, loopback left out.
     ips=$(old '[.[0].HostConfig.PortBindings["9050/tcp"][]? | if .HostIp == "" then "0.0.0.0" else .HostIp end | select(test("^127\\.|^::1$") | not)] | unique | .[]')
     WAS_LAN=$(grep -xF -- "$addr" <<<"$ips" || sed -n 1p <<<"$ips")
@@ -291,7 +298,7 @@ elif [ -n "$old_json" ]; then
 else
   f=$(conf_get COMPOSE_FILE)
   if [ -f "$f" ] && [ "$f" != "$FILE" ]; then
-    die "$CONF names the stack in $f, but no container \"$NAME\" exists. Start it (docker compose -p $(conf_get COMPOSE_PROJECT) -f $f up -d) and run this again. For a new stack instead, remove $CONF first."
+    die "$CONF names the stack in $f, but no container \"$NAME\" exists. Start it (docker compose -p $(conf_get COMPOSE_PROJECT) -f $f up -d --force-recreate) and run this again. For a new stack instead, remove $CONF first."
   fi
   ok "none; a new stack will be installed in $DIR"
 fi
@@ -358,6 +365,7 @@ else
 fi
 chmod 0600 "$CONF"
 if [ -n "$FILE" ]; then conf_set BACKEND compose; conf_set COMPOSE_FILE "$FILE"; conf_set COMPOSE_PROJECT "$PROJECT"; fi
+[ "$PLAN" = keep ] || [ "$NAME" = torproxy ] || conf_set CONTAINER torproxy   # as in deploy/stack.yml
 [ -z "$MODE" ] || conf_set MODE "$MODE"
 [ -z "$SOAK" ] || conf_set MIN_RELEASE_AGE_HOURS "$SOAK"
 [ -z "$NOTIFY" ] || conf_set NOTIFY_URL "$NOTIFY"
@@ -403,10 +411,16 @@ if [ "$PLAN" != keep ]; then
   elif [ -n "$STATE_DIR_HOST" ]; then
     sed -i "s|- arti-data:/var/lib/arti\$|- $STATE_DIR_HOST:/var/lib/arti|" "$FILE"
   fi
-  # deploy/lan-firewall's BRIDGE rules match a fixed bridge name: keep it. (Compose
-  # would also have to recreate the network, which fails while others use it.)
-  bridge=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' torproxy 2>/dev/null) || bridge=""
-  [ -z "$bridge" ] || sed -i "s|^    # driver_opts:\$|    driver_opts:|; s|^    #   com.docker.network.bridge.name: .*|      com.docker.network.bridge.name: $bridge|" "$FILE"
+  # The network, when there is one: made by hand or by another stack, it is joined
+  # as it is. This stack's own keeps its fixed bridge name, which deploy/lan-firewall's
+  # BRIDGE rules match (and recreating it fails while other containers use it).
+  net=$(docker network inspect -f '{{index .Labels "com.docker.compose.project"}}/{{index .Options "com.docker.network.bridge.name"}}' torproxy 2>/dev/null) || net=$PROJECT/
+  bridge=${net#"$PROJECT"/}
+  if [ "$bridge" = "$net" ]; then
+    sed -i '/^networks:/,$ s|^    name: torproxy$|&\n    external: true|' "$FILE"
+  elif [ -n "$bridge" ]; then
+    sed -i "s|^    # driver_opts:\$|    driver_opts:|; s|^    #   com.docker.network.bridge.name: .*|      com.docker.network.bridge.name: $bridge|" "$FILE"
+  fi
   if [ "$LAN_IP" != none ]; then
     # shellcheck disable=SC2016  # the ${...} belongs to compose
     sed -i 's|^\( *\)# - "${TORPROXY_LAN_IP:|\1- "${TORPROXY_LAN_IP:|' "$FILE"
@@ -429,10 +443,11 @@ if [ "$PLAN" != keep ]; then
         # Its registry digest when it has one, else the local image.
         ref=$(docker image inspect -f '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$OLD_IMAGE" 2>/dev/null || true)
         ref=${ref:-$OLD_IMAGE}
-        sed -i "s|$IMAGE@$digest|$ref|" "$FILE"
         # and publish it where it was before, not where this run wanted it
-        if [ -n "$WAS_LAN" ]; then sed -i "s|^TORPROXY_LAN_IP=.*|TORPROXY_LAN_IP=$WAS_LAN|" "$DIR/.env"
-        else sed -i '/^ *- "\${TORPROXY_LAN_IP:/d' "$FILE"; fi
+        sed -i -e "s|$IMAGE@$digest|$ref|" -e '/^    ports:$/,/^    volumes:$/{//!d}' -e "s|^    ports:\$|    ports: $OLD_PORTS|" "$FILE"
+        # First remove what the switch left: "up" takes a container that Docker is
+        # still stopping for a running one, and leaves a half-made one as it is.
+        for id in $(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT"); do docker rm -f "$id" >/dev/null; done
         out=$(up) || { printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"; }
         mv "$FILE" "$FILE.failed"
         ;;
