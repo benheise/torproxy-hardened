@@ -875,9 +875,9 @@ jobs:
   # verified by then.
   # One job, one approval: it releases each variant that was published in
   # this run and skips a variant that wasn't. ci/publish.sh refuses to move a
-  # tag to an older commit or an older build, so approving an old run late, or
-  # running it again, can't roll it back. To roll back on purpose, set the
-  # repository variable ALLOW_ROLLBACK to 1 for that one run.
+  # tag to an older commit or an image that was scanned earlier, so approving an
+  # old run late, or running this job again, can't roll it back. To roll back on
+  # purpose, set the repository variable ALLOW_ROLLBACK to 1 for that one run.
   release:
     name: Release
     needs: publish

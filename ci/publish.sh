@@ -21,7 +21,9 @@
 # points at a build of a later commit, or at a later build of the same commit
 # (`release` then exits 3). ALLOW_ROLLBACK=1 switches this off. The order comes
 # from the commit that each index records, from this clone's history, so the
-# clone must be a full one (fetch-depth: 0), and from the signed scan times.
+# clone must be a full one (fetch-depth: 0), and from the signed scan times. If
+# the image that would stay can't be verified, `release` fails, and `promote`
+# leaves that tag alone and warns.
 # (The sha-<commit> tag is at whatever run of that commit published last.)
 #
 # Env: IMAGE (registry/name, no tag), SHA (commit), SOURCE (repository URL),
@@ -49,7 +51,9 @@ trap 'rm -rf "$tmp"' EXIT
 
 out() { [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "$1" >> "$GITHUB_OUTPUT"; echo "$1"; }
 die() { echo "::error::publish.sh: $*" >&2; exit 1; }
-digest_of() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r '.digest'; }
+# From the index itself: for "--format", buildx also reads the platform images, and
+# if one is missing it says "not found", as for a tag that does not exist.
+digest_of() { docker buildx imagetools inspect "$1" --raw | sha256sum | sed 's/^\([0-9a-f]*\).*/sha256:\1/'; }
 index_json() { # DIGEST: the index, checked, because buildx prints whatever the registry sent
   docker buildx imagetools inspect "$IMAGE@$1" --raw > "$tmp/index.json"
   [[ "sha256:$(sha256sum "$tmp/index.json" | cut -d' ' -f1)" == "$1" ]] \
@@ -58,10 +62,11 @@ index_json() { # DIGEST: the index, checked, because buildx prints whatever the 
 }
 declare -A documents=()   # DIGEST -> the folder with its verified documents
 verify() { # DIGEST [DIR]: verify the image as a consumer would, once
+  local dir=${2:-$tmp/$1}
   [[ -z "${documents[$1]:-}" ]] || return 0
-  documents[$1]=${2:-$tmp/$1}
   COSIGN_KEY=${TEST_PUBLIC_KEY:-} COSIGN_IGNORE_TLOG=${TEST_PUBLIC_KEY:+1} \
-    "$root/scripts/verify-image.sh" "$IMAGE@$1" "${documents[$1]}"
+    "$root/scripts/verify-image.sh" "$IMAGE@$1" "$dir" || return 1
+  documents[$1]=$dir
 }
 move() { # DIGEST TAG...: point the tags at the image, and check that they do
   local digest=$1 t got args=(); shift
@@ -77,9 +82,9 @@ move() { # DIGEST TAG...: point the tags at the image, and check that they do
 # May a tag move? These run in the script's own shell, not in "$(...)" or an
 # "if", so that every failure stops it: an order that can't be read is no reason
 # to move a tag.
-may_move() { # TAG DIGEST: sets keep to the reason to leave the tag where it is, or to nothing
+may_move() { # TAG DIGEST: sets keep to the reason to leave the tag where it is, or to nothing, and level to how bad that is
   local current order arch changed old new
-  keep=""
+  keep="" level=notice
   if ! current=$(digest_of "$IMAGE:$1" 2>"$tmp/err"); then
     [[ "$(tail -n 1 "$tmp/err")" == *": not found" ]] || { cat "$tmp/err" >&2; die "could not read where $IMAGE:$1 points"; }
     return 0   # there is no such tag yet
@@ -87,8 +92,13 @@ may_move() { # TAG DIGEST: sets keep to the reason to leave the tag where it is,
   if [[ "$current" == "$2" || "${ALLOW_ROLLBACK:-}" == 1 ]]; then return 0; fi
   compare_commits "$current" "$2"
   if [[ $order == later ]]; then return 0; fi
-  # A tag is only left on an image that is ours.
-  verify "$current" >&2 || die "could not verify $current, which $IMAGE:$1 points at"
+  # A tag is only left on an image that is ours. If it isn't, or its attestations
+  # are gone, a person has to look at it. No release waits for a versioned tag, though.
+  if ! verify "$current" >&2; then
+    keep="could not verify $current, which $IMAGE:$1 points at (ALLOW_ROLLBACK=1 moves the tag without this check)" level=warning
+    [[ "$cmd" == promote ]] || die "$keep"
+    return 0
+  fi
   if [[ $order == earlier ]]; then keep="it points at a build of a later commit ($current)"; return 0; fi
   # The same commit: no platform may get an image that was scanned earlier. An
   # image that is in both doesn't count: the scans of either build are its scans.
@@ -149,7 +159,6 @@ case $cmd in
       --annotation "index:org.opencontainers.image.description=$desc" \
       --tag "$candidate" "${digests[@]/#/$IMAGE@}"
     digest=$(digest_of "$candidate")
-    [[ "$digest" == sha256:* ]] || die "could not read the index digest"
     # The index must reference exactly the images that were tested and scanned.
     listed=$(index_json "$digest" | jq -r '.manifests[].digest' | sort)
     [[ "$listed" == "$(printf '%s\n' "${digests[@]}" | sort)" ]] || die "index manifests differ from the scanned digests"
@@ -186,7 +195,7 @@ case $cmd in
     tags=()
     for t in "${prefix}arti-$arti" "${prefix}$(date -u +%F)"; do
       may_move "$t" "$digest"
-      if [[ -z "$keep" ]]; then tags+=("$t"); else echo "::notice::not moving $IMAGE:$t: $keep"; fi
+      if [[ -z "$keep" ]]; then tags+=("$t"); else echo "::$level::not moving $IMAGE:$t: $keep"; fi
     done
     tags+=("sha-${SHA:0:12}$suffix")   # there already; this checks it with the others
     move "$digest" "${tags[@]}"

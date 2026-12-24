@@ -57,8 +57,8 @@ gates() {
   start "gate: a fixable High from Grype"; scan new grype:GHSA-1:High:rsa:2; gate; expect 1 "| grype | GHSA-1 | HIGH | rsa | 1 | 2 |"
   start "gate: a fixable Critical from Grype"; scan new grype:GHSA-1:Critical:rsa:2; gate; expect 1 "| grype | GHSA-1 | CRITICAL | rsa | 1 | 2 |"
   start "gate: HIGH without a fix, MEDIUM with one"; scan new trivy:CVE-1:HIGH:glibc: trivy:CVE-2:MEDIUM:glibc:2 grype:GHSA-1:High:rsa: grype:GHSA-2:Medium:rsa:2; gate; expect 0 "gate: PASS"
-  start "gate: fixable but not rated"; scan new trivy:CVE-1:UNKNOWN:glibc:2 grype:GO-1::stdlib:2; gate; expect 0 "Fixable, not yet rated" "CVE-1" "GO-1"
-  claim "counted" is "$(cat "$T/new/unrated.txt")" 2
+  start "gate: fixable but not rated"; scan new trivy:CVE-1:UNKNOWN:glibc:2 grype:GO-1::stdlib:2 grype:GO-2:Unknown:stdlib:2; gate; expect 0 "Fixable, not yet rated" "CVE-1" "GO-1" "GO-2"
+  claim "counted" is "$(cat "$T/new/unrated.txt")" 3
 
   # A report that is not complete is no pass, and no reason to compare either.
   start "gate: Trivy's report is cut short"; scan new trivy:CVE-1:CRITICAL:glibc:2; truncate -s -9 "$T/new/trivy.json"; echo pass > "$T/new/gate.txt"; gate; expect 2 "trivy.json is missing or not a complete Trivy report"; claim "no result" result none
@@ -86,7 +86,8 @@ gates() {
 }
 
 # --- publishing
-# A registry: $T/tags/TAG holds a digest, and $T/blobs/DIGEST what is sent for it.
+# A registry: $T/tags/TAG holds a digest, and $T/blobs/DIGEST what is sent for it
+# (or, when somebody asks for the digest itself, what $T/instead-DIGEST names).
 # The stand-in for verify-image.sh takes an index as ours if $T/signed has its
 # digest, and $T/scanned holds when an image was scanned last. The clone has the
 # commits 1, 2 and 3, and 4 on another branch; there is no commit 5.
@@ -119,8 +120,10 @@ echo "$*" >> "$T/calls"
 case $3 in
   inspect)
     ref=$4; key=${ref##*[:@]}
-    if [[ "$ref" == *@* ]]; then digest=sha256:$key; else digest=$(cat "$T/tags/$key" 2>/dev/null) || { echo "ERROR: $ref: not found" >&2; exit 1; }; fi
-    if [[ "$5" == --raw ]]; then cat "$T/blobs/$digest"; else echo "{\"digest\":\"$digest\"}"; fi ;;
+    if [[ "$ref" == *@* ]]; then digest=$(cat "$T/instead-sha256:$key" 2>/dev/null || echo "sha256:$key"); else digest=$(cat "$T/tags/$key" 2>/dev/null) || { echo "ERROR: $ref: not found" >&2; exit 1; }; fi
+    if [[ "$5" == --raw ]]; then cat "$T/blobs/$digest"
+    elif [[ -e "$T/gone" ]]; then echo "ERROR: failed to copy: content of a platform image not found: not found" >&2; exit 1   # it reads them all
+    else echo "{\"digest\":\"$digest\"}"; fi ;;
   create)
     shift 3; tags=() notes={} images=()
     while (( $# )); do
@@ -188,33 +191,36 @@ publishing() {
 }
 # When a tag is there already: the same rules for both commands.
 moving() { # promote|release
-  local cmd=$1 t=latest kept=3 old new current
-  [[ $cmd == release ]] || t=$arti kept=0
+  local cmd=$1 t=latest day="" kept=3 unsure=1 how="::error::publish.sh" old new current
+  [[ $cmd == release ]] || t=$arti day=$(date -u +%F) kept=0 unsure=0 how="::warning::not moving registry/torproxy:$arti"
   case_of() { start_publish "$cmd: $1"; }
-  now() { echo "$1" > "$T/tags/$t"; }   # the tag points at DIGEST
-  case_of "a later commit"; image current 1 19; image new 3 20; now "$current"; publish "$cmd" "$new"; expect 0 "$t -> $new"; claim "the tag" tag $t "$new"
+  now() { tee "$T/tags/$t" ${day:+"$T/tags/$day"} <<<"$1" >/dev/null; }   # the tags of this command point at DIGEST
+  at() { is "$(cat "$T/tags/$t" ${day:+"$T/tags/$day"} | sort -u)" "$1"; }
+  case_of "a later commit"; image current 1 19; image new 3 20; now "$current"; publish "$cmd" "$new"; expect 0 "$t -> $new"; claim "the tag" at "$new"
   claim "needs only the new image verified" is "$(grep '^verify' "$T/calls")" "verify $new"
-  case_of "an earlier commit that was built again"; image current 3 20; image old 1 23; now "$current"; publish "$cmd" "$old"; expect $kept "points at a build of a later commit"; claim "the tag" tag $t "$current"
-  publish ALLOW_ROLLBACK=0 "$cmd" "$old"; name+=", ALLOW_ROLLBACK=0"; expect $kept "points at a build of a later commit"; claim "the tag" tag $t "$current"
-  publish ALLOW_ROLLBACK=1 "$cmd" "$old"; name+=", then 1"; expect 0 "::warning::ALLOW_ROLLBACK is 1" "$t -> $old"; claim "the tag" tag $t "$old"
-  case_of "a later build of the same commit"; image current 3 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 0 "$t -> $new"; claim "the tag" tag $t "$new"
-  case_of "one with the same arm64 image, scanned again"; image current 3 20; image new 3 21 =current; now "$current"; publish "$cmd" "$new"; expect 0 "$t -> $new"; claim "the tag" tag $t "$new"
-  case_of "an earlier build of the same commit"; image current 3 21; image old 3 20; now "$current"; publish "$cmd" "$old"; expect $kept "a later build of the same commit ($current: arm64 scanned 2026-12-21T05:45:00Z, here 2026-12-20T05:45:00Z)"; claim "the tag" tag $t "$current"
-  case_of "one that was scanned at the same time"; image current 3 20; image new 3 20; now "$current"; publish "$cmd" "$new"; expect $kept "a later build"; claim "the tag" tag $t "$current"
-  case_of "one that is later for amd64 only"; image current 3 20; image new 3 21 19; now "$current"; publish "$cmd" "$new"; expect $kept "a later build"; claim "the tag" tag $t "$current"
-  case_of "one that is later for arm64 only"; image current 3 20; image new 3 19 21; now "$current"; publish "$cmd" "$new"; expect $kept "a later build"; claim "the tag" tag $t "$current"
+  case_of "an earlier commit that was built again"; image current 3 20; image old 1 23; now "$current"; publish "$cmd" "$old"; expect $kept "points at a build of a later commit"; claim "the tag" at "$current"
+  publish ALLOW_ROLLBACK=0 "$cmd" "$old"; name+=", ALLOW_ROLLBACK=0"; expect $kept "points at a build of a later commit"; claim "the tag" at "$current"
+  publish ALLOW_ROLLBACK=1 "$cmd" "$old"; name+=", then 1"; expect 0 "::warning::ALLOW_ROLLBACK is 1" "$t -> $old"; claim "the tag" at "$old"
+  case_of "a later build of the same commit"; image current 3 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 0 "$t -> $new"; claim "the tag" at "$new"
+  case_of "one with the same arm64 image, scanned again"; image current 3 20; image new 3 21 =current; now "$current"; publish "$cmd" "$new"; expect 0 "$t -> $new"; claim "the tag" at "$new"
+  case_of "an earlier build of the same commit"; image current 3 21; image old 3 20; now "$current"; publish "$cmd" "$old"; expect $kept "a later build of the same commit ($current: arm64 scanned 2026-12-21T05:45:00Z, here 2026-12-20T05:45:00Z)"; claim "the tag" at "$current"
+  case_of "the same, while the registry has lost a platform image of the current one"; image current 3 21; image old 3 20; touch "$T/gone"; now "$current"; publish "$cmd" "$old"; expect $kept "a later build of the same commit"; claim "the tag" at "$current"
+  case_of "one that was scanned at the same time"; image current 3 20; image new 3 20; now "$current"; publish "$cmd" "$new"; expect $kept "a later build"; claim "the tag" at "$current"
+  case_of "one that is later for amd64 only"; image current 3 20; image new 3 21 19; now "$current"; publish "$cmd" "$new"; expect $kept "a later build"; claim "the tag" at "$current"
+  case_of "one that is later for arm64 only"; image current 3 20; image new 3 19 21; now "$current"; publish "$cmd" "$new"; expect $kept "a later build"; claim "the tag" at "$current"
   case_of "another index of the same images"; image current 3 20; jq -c . "$T/blobs/$current" > "$T/index"; new=sha256:$(sha256sum "$T/index" | cut -d' ' -f1); mv "$T/index" "$T/blobs/$new"; touch "$T/signed/$new"
-  now "$current"; publish "$cmd" "$new"; expect $kept "it points at the same images ($current)"; claim "the tag" tag $t "$current"
+  now "$current"; publish "$cmd" "$new"; expect $kept "it points at the same images ($current)"; claim "the tag" at "$current"
   case_of "the same image again"; image new 3 20; now "$new"; publish "$cmd" "$new"; expect 0 "$t -> $new"
 
-  # If the order can't be told, or the image that would stay isn't ours, it is an error.
-  case_of "an image that can't be verified"; image current 1 19; image new 3 20; rm "$T/signed/$new"; now "$current"; publish "$cmd" "$new"; expect 1 "check(s) failed"; claim "the tag" tag $t "$current"
-  case_of "the current one can't be verified (same commit)"; image current 3 20; image new 3 21; rm "$T/signed/$current"; now "$current"; publish "$cmd" "$new"; expect 1 "could not verify $current, which registry/torproxy:$t points at"; claim "the tag" tag $t "$current"
-  case_of "the current one can't be verified (later commit)"; image current 3 20; image old 1 21; rm "$T/signed/$current"; now "$current"; publish "$cmd" "$old"; expect 1 "could not verify $current"; claim "the tag" tag $t "$current"
-  case_of "the current one names no commit of this clone"; image current 5 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 1 "'${commit[5]}' is not a commit in this clone"; claim "the tag" tag $t "$current"
-  case_of "the current one is from another branch"; image current 4 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 1 "neither of their commits ${commit[4]} and ${commit[3]} follows from the other"; claim "the tag" tag $t "$current"
+  # If the order can't be told, it is an error. So it is when the image that would stay isn't ours, but for a versioned tag that is a warning.
+  case_of "an image that can't be verified"; image current 1 19; image new 3 20; rm "$T/signed/$new"; now "$current"; publish "$cmd" "$new"; expect 1 "check(s) failed"; claim "the tag" at "$current"
+  case_of "the current one can't be verified (same commit)"; image current 3 20; image new 3 21; rm "$T/signed/$current"; now "$current"; publish "$cmd" "$new"; expect "$unsure" "$how: could not verify $current, which registry/torproxy:$t points at (ALLOW_ROLLBACK=1 moves the tag"; claim "the tag" at "$current"
+  publish ALLOW_ROLLBACK=1 "$cmd" "$new"; name+=", ALLOW_ROLLBACK=1"; expect 0 "$t -> $new"; claim "the tag" at "$new"
+  case_of "the current one can't be verified (later commit)"; image current 3 20; image old 1 21; rm "$T/signed/$current"; now "$current"; publish "$cmd" "$old"; expect "$unsure" "could not verify $current"; claim "the tag" at "$current"
+  case_of "the current one names no commit of this clone"; image current 5 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 1 "'${commit[5]}' is not a commit in this clone"; claim "the tag" at "$current"
+  case_of "the current one is from another branch"; image current 4 20; image new 3 21; now "$current"; publish "$cmd" "$new"; expect 1 "neither of their commits ${commit[4]} and ${commit[3]} follows from the other"; claim "the tag" at "$current"
   case_of "the registry does not say where the tag points"; image current 3 20; image new 3 21; now "$current"; touch "$T/no-registry"; publish "$cmd" "$new"; expect 1 "could not read where registry/torproxy:$t points"
-  case_of "the registry answers with another index"; image current 3 21; image new 3 20; image old 1 19; now "$current"; cp "$T/blobs/$old" "$T/blobs/$current"; publish "$cmd" "$new"; expect 1 "with something else"; claim "the tag" tag $t "$current"
+  case_of "the registry answers with another index"; image current 3 21; image new 3 20; image old 1 19; now "$current"; echo "$old" > "$T/instead-$current"; publish "$cmd" "$new"; expect 1 "with something else"; claim "the tag" at "$current"
   case_of "the registry does not move the tag"; image current 1 19; image new 3 20; now "$current"; touch "$T/stuck-$t"; publish "$cmd" "$new"; expect 1 "$t resolves to $current, not the signed digest $new"
 }
 promoting() { moving promote; }
@@ -332,7 +338,8 @@ did() { grep -qF -e "$1" "$T/done" || { cat "$T/done"; return 1; }; }
 nothing() { [[ ! -s "$T/done" ]] || { cat "$T/done"; return 1; }; }
 github() {
   local unread
-  start_github "alert: a new problem"; run ci/alert.sh open "It broke" "Details"; expect 0 ""; claim "opens an issue for the owner" did "repos/owner/repo/issues title=It broke body=Details"
+  start_github "alert: a new problem"; run ci/alert.sh open "It broke" "Details"; expect 0 ""; claim "opens an issue" did "repos/owner/repo/issues title=It broke body=Details"
+  claim "assigned to the owner" did "assignees[]=owner"; claim "who is mentioned" did "cc @owner"
   start_github "alert: a problem that is known"; issues "7|It broke" "8|It broke again"; run ci/alert.sh open "It broke" "Details"; claim "adds a comment" did "repos/owner/repo/issues/7/comments"
   start_github "alert: once"; issues "7|It broke"; run ci/alert.sh once "It broke" "Details"; expect 0 "issue #7 is already open"; claim "does nothing" nothing
   start_github "alert: close"; issues "7|It broke"; run ci/alert.sh close "It broke" "Fixed"; claim "closes it" did "repos/owner/repo/issues/7 PATCH state=closed"
@@ -346,7 +353,7 @@ github() {
   echo '{"protection_rules":[{"type":"required_reviewers"}]}' > "$T/repos_owner_repo_environments_release.json"
   run ci/check-protections.sh; expect 0 "Ruleset and release reviewer are in place"; claim "closes the issue" did "issues/7 PATCH state=closed"
   : > "$T/done"; name="protections: a rollback was left on"
-  run env ALLOW_ROLLBACK=1 ci/check-protections.sh; expect 0 "\`ALLOW_ROLLBACK\` is 1"; claim "says so in the issue" did "issues/7/comments body=As of"
+  run env ALLOW_ROLLBACK=1 ci/check-protections.sh; expect 0 "\`ALLOW_ROLLBACK\` is 1"; claim "comments on the issue" did "issues/7/comments body=As of"; claim "and says so there" did "\`ALLOW_ROLLBACK\` is 1"
   for unread in "release environment:environments_release" "branch rules:rules_branches_main"; do
     : > "$T/done"; mv "$T/repos_owner_repo_${unread#*:}.json" "$T/away"; name="protections: the ${unread%:*} can't be read"
     run ci/check-protections.sh; expect 0 "::warning::Could not read the ${unread%:*}"; claim "leaves the issue open" nothing
