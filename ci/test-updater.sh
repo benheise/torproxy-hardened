@@ -188,7 +188,7 @@ refusals() {
 }
 settings() {
   start "container that is not on the pinned digest is reported"; echo "$img@$C" > "$T/running"; run
-  claim "$name" says "but the container torproxy runs $img@$C"
+  claim "$name" says "but the container torproxy runs $img@$C. Redeploy it (docker compose .* up -d --force-recreate </dev/null, or"   # (without a terminal: Compose could ask there to delete the volume)
   run FORCE=1; expect 0 "$B" "updated to"
   start "a missing container is reported"; : > "$T/running"; run; claim "$name" says "but the container torproxy runs nothing"
   start "a docker daemon that does not answer is reported as that"; touch "$T/no-daemon"; run; expect 1 "$A" "docker does not answer: Cannot connect"

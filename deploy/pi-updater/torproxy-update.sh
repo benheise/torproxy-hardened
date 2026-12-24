@@ -227,8 +227,8 @@ pending=$STATE_DIR/pending-$CONTAINER   # "<epoch> <new digest> <old digest> [fa
 
 # One run at a time: the timer and a run by hand must not both redeploy.
 exec 9>"$STATE_DIR/lock-$CONTAINER"
-# (The other run sends the ping. install.sh holds the lock when it asks for a --vet.)
-(( vet )) || flock -n 9 || { log "another run is in progress; nothing done"; quiet=1; exit 0; }
+# (The other run sends the ping.)
+flock -n 9 || { log "another run is in progress; nothing done"; quiet=1; exit 0; }
 work=$(mktemp -d)
 
 try_put() { # FILE TEXT: in one step, so a power loss leaves the old text or the new one

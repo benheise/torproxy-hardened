@@ -78,16 +78,18 @@ done
 
 # (-E: also in functions. A failure in a subshell is reported once, by its caller.)
 trap '[ "$BASHPID" != "$$" ] || printf "\nSTOPPED: unexpected error at line %s of install.sh (command: %s)\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
-TMP="" PENDING=""
+TMP=""
 SWITCHING=0   # 1 while the old proxy is down and the new one has not worked yet
+UPDATING=0    # 1 while the updater is at work for this run
 # Every way out of this script ends here: the end, "die", a failed command,
 # Ctrl-C, a closed SSH session. A switch that was not completed is undone.
 finish() { # [EXIT-CODE]
   local rc=${1:-$?}
   trap '' INT TERM HUP PIPE   # not to be stopped, also without a terminal to write to
   trap - ERR EXIT
-  if [ "$SWITCHING" = 1 ]; then set +e; undo; fi
-  [ -z "$PENDING" ] || [ ! -s "$PENDING" ] || warn "an update was cut short, and the proxy may be down. To finish it: sudo torproxy-update.sh"
+  set +e
+  if [ "$SWITCHING" = 1 ]; then undo; fi
+  if [ "$UPDATING" = 1 ] && [ -s "$PENDING" ]; then warn "the update is not finished, and the proxy may be down. To finish it: sudo torproxy-update.sh"; fi
   [ -z "$TMP" ] || rm -rf "$TMP"
   exit "$rc"
 }
@@ -204,14 +206,16 @@ ok "$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*/cosign /p'
 step "Looking for a running torproxy"
 NAME=$(conf_get CONTAINER)
 NAME=${NAME:-torproxy}
-# One run at a time, with the updater's own lock: what another run is replacing
-# would look like the remains of one that was cut short.
 STATE=${STATE_DIR:-$(conf_get STATE_DIR)}
 STATE=${STATE:-/var/lib/torproxy-updater}
-mkdir -p "$STATE"
-exec 8>"$STATE/lock-$NAME"
-flock -n 8 || die "another run of this installer, or the updater, is still at work. Wait until it has ended, then run this again. (sudo lslocks | grep lock-$NAME shows its process.)"
-PENDING=$STATE/pending-$NAME   # the updater's mark of a switch that was not finished
+lock() { # CONTAINER: the updater's own lock, against a run of it or of this script at the same time
+  PENDING=$STATE/pending-$1   # the updater's mark of a switch that was not finished
+  mkdir -p "$STATE"
+  exec 8>"$STATE/lock-$1"
+  flock -n 8 || die "another run of this installer, or the updater, is at work. Wait until it has ended, then run this again."
+}
+# What such a run is replacing would look like the remains of one that was cut short.
+lock "$NAME"
 # Compose makes the new container as <id>_$NAME, removes the old one and renames
 # the new one. Cut short in between, it never does the rest by itself.
 for half in $(docker ps -aq --filter "name=^[0-9a-f]{12}_$NAME\$"); do
@@ -229,6 +233,7 @@ if docker container inspect torproxy-replaced >/dev/null 2>&1; then
   running || die "an earlier run was cut short, and the proxy that ran before it is now called torproxy-replaced. Put it back (docker stop torproxy-replaced && ${old_json:+docker rm torproxy && }$back), then run this again."
   die "a container torproxy-replaced is left from an earlier run that was cut short: it is the proxy that ran before that. Remove it if the new one works (docker rm torproxy-replaced), else put it back (docker stop torproxy-replaced && docker rm -f torproxy && $back). Then run this again."
 fi
+exec 8>&-   # free again while this run asks questions: the daily run would be skipped
 # shellcheck disable=SC2016  # $l is jq's
 label() { old --arg l "$1" '.[0].Config.Labels[$l] // empty'; }
 by_hand='Move it by hand: "Moving from Portainer to a compose file" in deploy/pi-updater/README.md.'
@@ -236,6 +241,7 @@ PLAN=new FILE=$DIR/compose.yaml PROJECT=torproxy TAG=latest
 OLD_ID="" OLD_IMAGE="" OLD_REF="" OLD_PORTS="" WAS_LAN="" STATE_VOL="" STATE_DIR_HOST="" NETWORK=""
 # This host's address on the LAN: the one its default route uses.
 addr=$( (ip -4 route get 1.1.1.1 2>/dev/null || true) | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
+[ "$(label dev.torproxy.variant)" != bridges ] || TAG=bridges
 if [ "$(conf_get BACKEND)" = portainer ]; then
   # An updater set up for Portainer's API keeps working that way.
   PLAN=keep FILE=""
@@ -244,7 +250,6 @@ elif [ -n "$old_json" ]; then
   OLD_ID=$(old '.[0].Id')
   OLD_IMAGE=$(old '.[0].Image')
   OLD_REF=$(old '.[0].Config.Image')
-  [ "$(label dev.torproxy.variant)" != bridges ] || TAG=bridges
   p=$(label com.docker.compose.project)
   f=$(label com.docker.compose.project.config_files)
   # After a move in Arcane, the container can still name its old file.
@@ -316,23 +321,21 @@ elif [ -n "$old_json" ]; then
     esac
   fi
 else
-  f=$(conf_get COMPOSE_FILE)
-  if [ -f "$f" ] && [ "$f" != "$FILE" ]; then
-    die "$CONF names the stack in $f, but no container \"$NAME\" exists. Start it (docker compose -p $(conf_get COMPOSE_PROJECT) -f $f up -d </dev/null) and run this again. For a new stack instead, remove $CONF first."
-  fi
+  # A stack without its container: the one in the settings, else one in the folder.
+  f=$(conf_get COMPOSE_FILE) p=$(conf_get COMPOSE_PROJECT)
+  [ -f "$f" ] || f=$FILE p=$PROJECT
+  [ ! -e "$f" ] ||
+    die "there is a stack in $f, but no container called $NAME. Start it (docker compose -p ${p:-torproxy} -f $f up -d --force-recreate </dev/null), with \"container_name: $NAME\" in its service, then run this again. For a new stack instead, move that file away."
   ok "none; a new stack will be installed in $DIR"
 fi
 if [ "$PLAN" = keep ]; then
   [ -z "$LAN_IP" ] || warn "--lan-ip is ignored: the ports are set in the existing stack."
 elif [ -e "$FILE" ]; then
-  [ -z "$old_json" ] || die "$FILE exists, but the container torproxy does not come from it. Move that file away, then run this again."
-  others=$(docker ps -a --filter "label=com.docker.compose.project.config_files=$FILE" --format '{{.Names}}' | paste -sd' ' -)
-  [ -z "$others" ] || die "$FILE exists already, and runs as: $others. Put the name of the proxy's container into $CONF (CONTAINER=<name>), then run this again."
-  die "$FILE exists, but no container torproxy. Start it (docker compose -p $PROJECT -f $FILE up -d </dev/null) or move that file away, then run this again."
+  die "$FILE exists, but the container torproxy does not come from it. Move that file away, then run this again."
 fi
 if [ "$PLAN" = new ] || [ "$PLAN" = replace ]; then
-  others=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=torproxy --format '{{.Names}}' | paste -sd' ' -)
-  [ -z "$others" ] || die "the new stack would replace these containers, which are in a compose project \"$PROJECT\" already: $others. Remove them (docker rm -f $others; their volumes stay), then run this again."
+  others=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}' | paste -sd' ' -)
+  [ -z "$others" ] || die "these containers are in a compose project called \"$PROJECT\", like the new stack: $others. Compose would take the two for one, and could replace or remove containers of the other. Give that project another name, or remove them (docker rm -f $others; their volumes stay), then run this again."
 fi
 if [ "$PLAN" = replace ] || [ "$PLAN" = move ]; then
   ask "Move it to $FILE and run the newest verified image there?" || die "left the running container alone. Nothing was changed."
@@ -382,6 +385,7 @@ install -m 0755 "$SRC/scripts/verify-image.sh" "$LIB/verify-image.sh"
 install -m 0755 "$SRC/deploy/pi-updater/torproxy-update.sh" "$UPDATER"
 if [ -e "$CONF" ]; then
   ok "keeping the settings in $CONF"
+  [ -n "$(conf_get TAG)" ] || conf_set TAG "$TAG"   # else the updater takes "latest", also for a bridges stack
 else
   install -m 0600 "$SRC/deploy/pi-updater/torproxy-updater.env.example" "$CONF"
   conf_set TAG "$TAG"
@@ -427,6 +431,9 @@ if [ "$PLAN" != keep ]; then
   ok "$digest: signature, attestations and provenance verified"
 
   step "Starting it from $FILE"
+  lock torproxy
+  [ "$(docker container inspect -f '{{.Id}}' torproxy 2>/dev/null)" = "$OLD_ID" ] ||
+    die "the container torproxy has changed since this run started. It was left alone. Run this again."
   owner=$DIR
   [ -d "$DIR" ] || { owner=$(dirname "$DIR"); install -d -m 0755 "$DIR"; }
   new=$TMP/compose.yaml
@@ -503,7 +510,10 @@ if [ "$PLAN" != keep ]; then
           sed -e "s|$IMAGE@$digest|$ref|" -e '/^    ports:$/,/^    volumes:$/{//!d}' -e "s|^    ports:\$|    ports: $OLD_PORTS|" "$new" >"$TMP/old.yaml"
           if ! out=$(up "$TMP/old.yaml"); then
             printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"
-          elif [ -n "$extra" ]; then warn "it is back without the settings listed above; redeploy the stack from its manager to get them back"; fi
+          else
+            gone=$(grep -v ' port ' <<<"$extra" | paste -sd, -)   # (the ports are back)
+            [ -z "$gone" ] || warn "it is back without: ${gone//,/, }. Redeploy the stack from its manager to have that again"
+          fi
         fi
         ;;
       replace)
@@ -548,7 +558,7 @@ fi
 
 # ------------------------------------------------------------------- first run
 step "Running the updater once"
-exec 8>&-   # it takes the lock itself
+exec 8>&-   # the updater takes the lock itself
 # (Not "sed", which a Ctrl-C ends. The updater still has to finish a step then, and
 # would stop halfway if nobody read what it says any more.)
 indent() { # reads to the end, even when there is no terminal left to write to
@@ -557,8 +567,10 @@ indent() { # reads to the end, even when there is no terminal left to write to
   while IFS= read -r l || [ -n "$l" ]; do printf '    %s\n' "$l" || true; done 2>/dev/null
 }
 first_run() {
+  UPDATING=1
   "$UPDATER" 2>&1 | indent ||
     die "the updater did not finish; its message is above. The timer was not changed. After fixing it, run this again."
+  UPDATING=0
 }
 # An image that is due replaces the running container: ask first. (Each check
 # verifies every signature again, so skip it when there is nothing to ask.)
