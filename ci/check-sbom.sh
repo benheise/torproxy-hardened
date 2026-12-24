@@ -6,6 +6,9 @@
 #   ci/check-sbom.sh SCANDIR VARIANT      VARIANT: default | bridges
 #
 # Fails if:
+#   - Arti's crates aren't listed: without the list that cargo-auditable embeds
+#     in the binary, neither the SBOM nor the scanners see any of Arti's
+#     dependencies, and the vulnerability gate has nothing to find in them
 #   - any crate vendors xz or zstd (Arti's compression feature): C
 #     decompressors fed by directory caches, which are Tor relays
 #   - SQLite isn't the Wolfi sqlite-libs package (Arti's static-sqlite feature
@@ -24,6 +27,12 @@ pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; failures=$((failures + 1)); }
 names=$(jq -r '.packages[].name' "$sbom" | sort -u)
 has() { grep -qxE "$1" <<<"$names"; }
+
+if has arti && has tor-proto; then
+  pass "Arti's crates are listed"
+else
+  fail "Arti's crates are not listed (was it built with cargo auditable?)"
+fi
 
 vendored=$(grep -xE 'liblzma-sys|lzma-sys|xz2|zstd-sys' <<<"$names" || true)
 if [[ -z "$vendored" ]]; then
