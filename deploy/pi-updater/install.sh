@@ -82,24 +82,18 @@ TMP=""
 SWITCHING=0   # 1 while the old proxy is down and the new one has not worked yet
 # Every way out of this script ends here: the end, "die", a failed command,
 # Ctrl-C, a closed SSH session. A switch that was not completed is undone.
-finish() {
-  local rc=$?
+finish() { # [EXIT-CODE]
+  local rc=${1:-$?}
   trap '' INT TERM HUP PIPE   # not to be stopped, also without a terminal to write to
-  trap - ERR
-  if [ "$SWITCHING" = 1 ]; then
-    set +e
-    # (Docker's client listens for Ctrl-C itself: keep it out of the terminal's reach.)
-    if setsid -w true 2>/dev/null; then docker() { setsid -w docker "$@"; }; fi
-    undo
-  fi
+  trap - ERR EXIT
+  if [ "$SWITCHING" = 1 ]; then set +e; undo; fi
   [ -z "$TMP" ] || rm -rf "$TMP"
   exit "$rc"
 }
 trap finish EXIT
-stopped() { trap '' INT TERM HUP PIPE; exit "$1"; }   # a second Ctrl-C must not stop "finish"
-trap 'stopped 130' INT
-trap 'stopped 143' TERM
-trap 'stopped 129' HUP
+trap 'finish 130' INT   # not just "exit": it may come when the script is on its way out already
+trap 'finish 143' TERM
+trap 'finish 129' HUP
 n=0
 step() { n=$((n + 1)); printf '\n[%d] %s\n' "$n" "$*"; }
 ok() { printf '    ok   %s\n' "$*"; }
@@ -209,9 +203,21 @@ ok "$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*/cosign /p'
 step "Looking for a running torproxy"
 NAME=$(conf_get CONTAINER)
 NAME=${NAME:-torproxy}
+# Compose makes the new container as <id>_$NAME, removes the old one and renames
+# the new one. Cut short in between, it never does the rest by itself.
+for half in $(docker ps -aq --filter "name=^[0-9a-f]{12}_$NAME\$"); do
+  docker rename "$half" "$NAME" 2>/dev/null || docker rm "$half" >/dev/null ||
+    die "remove the container $half (docker rm -f $half), which is left from a \"docker compose up\" that was cut short. Then run this again."
+done
 # ("container": the stack's network is called torproxy too.)
 old_json=$(docker container inspect "$NAME" 2>/dev/null) || old_json=""
-old() { jq -r "$@" <<<"$old_json"; } # [OPTION...] FILTER, on the running container
+old() { jq -r "$@" <<<"$old_json"; } # [OPTION...] FILTER, on the container that is there now
+running() { [ "$(old '.[0].State.Running')" = true ]; }
+if docker container inspect torproxy-replaced >/dev/null 2>&1; then
+  back="docker rename torproxy-replaced torproxy && docker start torproxy"
+  running || die "an earlier run was cut short, and the proxy that ran before it is now called torproxy-replaced. Put it back (${old_json:+docker rm torproxy && }$back), then run this again."
+  die "a container torproxy-replaced is left from an earlier run that was cut short: it is the proxy that ran before that. Remove it if the new one works (docker rm torproxy-replaced), else put it back (docker rm -f torproxy && $back). Then run this again."
+fi
 # shellcheck disable=SC2016  # $l is jq's
 label() { old --arg l "$1" '.[0].Config.Labels[$l] // empty'; }
 by_hand='Move it by hand: "Moving from Portainer to a compose file" in deploy/pi-updater/README.md.'
@@ -243,6 +249,7 @@ elif [ -n "$old_json" ]; then
       die "docker compose -p $PROJECT -f $FILE, which the updater runs, does not work: $(tail -n 1 "$TMP/err"). If the stack is started with other options (--env-file), put those settings in $(dirname "$FILE")/.env."
     [ "${hash##* }" = "$(label com.docker.compose.config-hash)" ] ||
       warn "$FILE (or its .env) does not describe the running container exactly; the next update will apply the differences."
+    running || die "the container $NAME is not running. Start it (docker compose -p $PROJECT -f $FILE up -d), then run this again."
     ok "compose project $PROJECT, file $FILE"
   else
     if [ -n "$p" ]; then
@@ -277,6 +284,7 @@ elif [ -n "$old_json" ]; then
     extra=$(old --argjson img "$img_env" --arg net "${p}_default" '.[0]
       | (((.Config.Env // []) - $img)[] | "environment variable " + (split("=")[0])),
         (.NetworkSettings.Networks // {} | keys[] | select(. != "torproxy" and . != "bridge" and . != $net) | "network " + .),
+        (.NetworkSettings.Networks[]?.IPAMConfig.IPv4Address // empty | select(. != "") | "fixed address \(.)"),
         (.HostConfig.PortBindings // {} | to_entries[] | .key as $c | (.value // [])[]
           | select($c != "9050/tcp" or .HostPort != "9050") | "published port \(.HostIp):\(.HostPort) -> \($c)"),
         (.Mounts[].Destination | select(. != "/var/lib/arti") | "mount " + .)')
@@ -306,10 +314,12 @@ fi
 if [ "$PLAN" = keep ]; then
   [ -z "$LAN_IP" ] || warn "--lan-ip is ignored: the ports are set in the existing stack."
 elif [ -e "$FILE" ]; then
-  die "$FILE exists, but the running torproxy does not come from it. Start it (docker compose -p $PROJECT -f $FILE up -d) or move it away, then run this again."
+  [ -z "$old_json" ] || die "$FILE exists, but the container torproxy does not come from it. Move that file away, then run this again."
+  die "$FILE exists, but no container torproxy. Start it (docker compose -p $PROJECT -f $FILE up -d --force-recreate) or move that file away, then run this again."
 fi
-if [ "$PLAN" = replace ] && docker container inspect torproxy-replaced >/dev/null 2>&1; then
-  die "a container named torproxy-replaced is left from an earlier run that was cut short: it is the proxy that ran before that. Remove it if the current one works, then run this again."
+if [ "$PLAN" = new ] || [ "$PLAN" = replace ]; then
+  others=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}' | paste -sd' ' -)
+  [ -z "$others" ] || die "the new stack would replace these containers, which are in a compose project \"$PROJECT\" already: $others. Remove them (docker rm -f $others; their volumes stay), then run this again."
 fi
 if [ "$PLAN" = replace ] || [ "$PLAN" = move ]; then
   ask "Move it to $FILE and run the newest verified image there?" || die "left the running container alone. Nothing was changed."
@@ -435,8 +445,9 @@ if [ "$PLAN" != keep ]; then
     else
       sed -i '/^networks:/,$ s|^    name: torproxy$|&\n    external: true|' "$FILE"
       # The old manager removes it with the old stack.
-      NETWORK=$(docker network inspect torproxy | jq -r '.[0] | ["docker network create", (.Options // {} | to_entries[] | "-o \(.key)=\(.value)"),
-        (.IPAM.Config // [] | .[] | "--subnet \(.Subnet)"), (if .EnableIPv6 then "--ipv6" else empty end), (if .Internal then "--internal" else empty end), .Name] | join(" ")')
+      NETWORK=$(docker network inspect torproxy | jq -r '.[0] | ["docker network create -d \(.Driver)", (.Options // {} | to_entries[] | "-o \(.key)=\(.value)"),
+        (.IPAM.Config // [] | .[] | "--subnet \(.Subnet)", (.Gateway // empty | "--gateway \(.)"), (.IPRange // empty | "--ip-range \(.)")),
+        (if .EnableIPv6 then "--ipv6" else empty end), (if .Internal then "--internal" else empty end), (if .Attachable then "--attachable" else empty end), .Name] | join(" ")')
     fi
   fi
   # Whoever manages the stacks folder (Arcane as uid 65532, say) can manage this one.
@@ -444,13 +455,17 @@ if [ "$PLAN" != keep ]; then
 
   # (Without a terminal: when a volume has settings that the file lacks, Compose
   # asks if it may delete the data in it. The answer is no, and nobody would see it.)
-  up() { docker compose -p "$PROJECT" -f "$FILE" up -d 2>&1 </dev/null; }
+  up() { docker compose -p "$PROJECT" --project-directory "$DIR" -f "${1:-$FILE}" up -d 2>&1 </dev/null; } # [FILE]
   # The old container, under its name. Stopped first: Docker may still be doing
   # that, and "start" would take it for a running one.
   start_old() {
+    local holder
+    holder=$(docker container inspect -f '{{.Id}}' torproxy 2>/dev/null)
+    [ -z "$holder" ] || [ "$holder" = "$OLD_ID" ] || docker rm -f "$holder" >/dev/null
     docker rename "$OLD_ID" torproxy >/dev/null 2>&1
     docker stop "$OLD_ID" >/dev/null 2>&1
-    docker start "$OLD_ID" >/dev/null
+    docker start "$OLD_ID" >/dev/null || return 1
+    docker container inspect torproxy >/dev/null 2>&1 || warn "it runs, but is still called torproxy-replaced (docker rename torproxy-replaced torproxy)"
   }
   undo() { # called by "finish"
     case "$PLAN" in
@@ -466,9 +481,10 @@ if [ "$PLAN" != keep ]; then
           for _ in {1..100}; do docker container inspect "$OLD_ID" >/dev/null 2>&1 || break; sleep 0.1; done
           ref=$(docker image inspect -f '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$OLD_IMAGE" 2>/dev/null || true)
           ref=${ref:-$OLD_IMAGE}
-          # and publish it where it was before, not where this run wanted it.
-          sed -i -e "s|$IMAGE@$digest|$ref|" -e '/^    ports:$/,/^    volumes:$/{//!d}' -e "s|^    ports:\$|    ports: $OLD_PORTS|" "$FILE"
-          out=$(up) || { printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"; }
+          # and publish it where it was before, not where this run wanted it. (The
+          # disk with the stack may be full, so its file is made elsewhere.)
+          sed -e "s|$IMAGE@$digest|$ref|" -e '/^    ports:$/,/^    volumes:$/{//!d}' -e "s|^    ports:\$|    ports: $OLD_PORTS|" "$FILE" >"$TMP/old.yaml"
+          out=$(up "$TMP/old.yaml") || { printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"; }
         fi
         mv "$FILE" "$FILE.failed"
         ;;
@@ -484,6 +500,10 @@ if [ "$PLAN" != keep ]; then
         ;;
     esac
   }
+  # Docker's client would stop at a Ctrl-C while the daemon goes on, and the undo
+  # would then find half of what is being made. Out of the terminal's reach it ends
+  # first, and the undo comes after it.
+  if setsid -w true 2>/dev/null; then docker() { setsid -w docker "$@"; }; fi
   SWITCHING=1   # from here on, every way out of this script puts the old proxy back
   if [ "$PLAN" = replace ]; then
     docker stop torproxy >/dev/null
@@ -570,5 +590,6 @@ if [ "$PLAN" = move ]; then
   echo "  The stack \"$PROJECT\" is still listed in its old manager. Removing it there also"
   echo "  removes this container (same project name). Do not tick \"remove volumes\", and then run:"
   [ -z "$NETWORK" ] || echo "    sudo $NETWORK     (if it is gone too)"
-  echo "    sudo docker compose -p $PROJECT -f $FILE up -d"
+  # (Without a terminal, Compose doesn't offer to delete a volume that has settings of its own.)
+  echo "    sudo docker compose -p $PROJECT -f $FILE up -d </dev/null"
 fi

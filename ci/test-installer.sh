@@ -26,7 +26,7 @@ export top REAL_DOCKER
 
 remove_all() { # every container but the registry, every network and every volume
   local id
-  for id in $(docker ps -aq --filter "name=^torproxy|^other$|^tor$"); do docker rm -f "$id"; done
+  for id in $(docker ps -aq --filter "name=torproxy|^other$|^tor$"); do docker rm -f "$id"; done
   for id in $(docker network ls -q --filter type=custom); do docker network rm "$id"; done
   for id in $(docker volume ls -q); do docker volume rm "$id"; done
 }
@@ -34,6 +34,7 @@ finish() {
   remove_all >/dev/null 2>&1 || true
   docker rm -fv registry >/dev/null 2>&1 || true
   ip addr del "$vpn/32" dev lo 2>/dev/null || true
+  umount "$top/stacks" 2>/dev/null || true
   rm -rf "$top"
 }
 trap finish EXIT
@@ -126,7 +127,7 @@ ip addr add "$vpn/32" dev lo 2>/dev/null || true   # a second address, such as a
 # --- the other stand-ins
 cat > "$top/bin/docker" <<'STUB'
 #!/usr/bin/env bash
-[[ "$*" != "$(cat "$top/fail" 2>/dev/null)" ]] || { echo "stub docker: failed as told: $*" >&2; exit 1; }
+[[ "$*" != $(cat "$top/at" 2>/dev/null) ]] || . "$top/do"   # see "at"
 exec "$REAL_DOCKER" "$@"
 STUB
 cat > "$top/bin/verify" <<'STUB'
@@ -164,7 +165,7 @@ start() { # NAME: an empty host, B is published. False if the case is not wanted
   name=$1
   [[ "$name" =~ $only ]] || return 1
   remove_all >/dev/null 2>&1 || true
-  rm -rf "$root" "$top/stacks" "$top/other" "$top/firewall-is-active" "$top/systemctl" "$top/curl" "$top/fail" "$top/unsigned" \
+  rm -rf "$root" "$top/stacks" "$top/other" "$top/firewall-is-active" "$top/systemctl" "$top/curl" "$top/at" "$top/unsigned" \
     && mkdir -p "$root"/{sbin,units,state} "$top/other" && echo 3 > "$top/cosign-version" && publish b \
     || { echo "test-installer.sh: could not prepare the case \"$name\"" >&2; exit 1; }
 }
@@ -179,8 +180,17 @@ at_terminal() { # [OPTION...]: the same at a terminal where nobody types
 }
 launch() { # [HEALTH_TIMEOUT]: "run --yes" in the background, as the process group $pid. (The shell would make it ignore SIGINT.)
   env --default-signal=INT,TERM,HUP "${environment[@]}" "HEALTH_TIMEOUT=${1:-60}" setsid bash "$installer" --yes --dir "$top/stacks/torproxy" > "$top/other/out" 2>&1 & pid=$!
+  echo "$pid" > "$top/other/pid"
 }
-landed() { rc=0; wait "$pid" || rc=$?; out=$(cat "$top/other/out"); }
+at() { echo "$1" > "$top/at"; echo "$2" > "$top/do"; }   # PATTERN SCRIPT: run SCRIPT first when docker is called like that
+up="compose * -f $file up -d"
+# shellcheck disable=SC2016  # they are for the script, where "$@" is the call
+{
+  fails='echo "failed as told: $*" >&2; exit 1'
+  ends='kill -KILL -- "-$(cat "$top/other/pid")"; exit'
+  works='"$REAL_DOCKER" "$@"'
+}
+landed() { rc=0; wait "$pid" 2>/dev/null || rc=$?; out=$(cat "$top/other/out"); }   # (no word about a run that was killed)
 poll() { local _; for _ in {1..600}; do ! "$@" || return 0; sleep 0.05; done; echo "FAIL  waited in vain for: $*"; failed=$((failed + 1)); }
 said() { grep -q "$1" "$top/other/out"; }
 sent() { grep -qx "$1" <<<"$(docker events --since "$since" --until "$(date +%s.%N)" --filter container=torproxy --filter event=kill --format '{{.Actor.Attributes.signal}}')"; }   # SIGNAL-NUMBER
@@ -225,6 +235,7 @@ removed_there() { # the old manager removes its stack; then the commands that "r
 }
 lacks() { ! grep -q "$@"; }
 gone() { ! docker container inspect "$1" >/dev/null 2>&1; }
+alone() { [[ "$(docker ps -a --format '{{.Names}}' | grep -vx registry)" == torproxy ]]; }   # no container but torproxy
 state=(-p 127.0.0.1:9050:9050 -v arti-data:/var/lib/arti)   # "docker run" as in README.md
 
 if start "new stack"; then
@@ -279,13 +290,14 @@ if start "also while another container uses that network"; then
   portainer "$fixed_bridge"; docker run -d --name other --network torproxy "$img@$A" >/dev/null; run --yes; expect 0 "$B" "Done."
   claim "the same bridge" test "$(bridge)" = br-torproxy
 fi
-subnet() { docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' torproxy; }
-own_subnet='s|^    name: torproxy$|&\n    ipam: {config: [{subnet: 172.31.7.0/24}]}|' other_key='s|^      - torproxy$|      - tor|; /^networks:/,$ s|^  torproxy:$|  tor:|'
+net() { docker network inspect torproxy | jq -c '.[0] | [.Driver, .Options, .IPAM.Config, .Internal, .Attachable]'; }
+own_net='s|^    name: torproxy$|&\n    ipam: {config: [{subnet: 172.31.7.0/24, gateway: 172.31.7.254, ip_range: 172.31.7.128/25}]}\n    driver_opts: {com.docker.network.driver.mtu: "1400"}\n    internal: true\n    attachable: true|'
+other_key='s|^      - torproxy$|      - tor|; /^networks:/,$ s|^  torproxy:$|  tor:|'
 for was in "that another container uses" "under another key in the compose text"; do
-  if start "a network with a subnet of its own, $was"; then
-    if [[ "$was" == under* ]]; then portainer "$own_subnet; $other_key"; else portainer "$own_subnet"; docker run -d --name other --network torproxy "$img@$A" >/dev/null; fi
-    run --yes; expect 0 "$B" "Done."; claim "keeps it" test "$(subnet)" = 172.31.7.0/24
-    claim "after a removal there" removed_there; expect 0 "$B" ""; claim "too" test "$(subnet)" = 172.31.7.0/24
+  if start "a network with settings of its own, $was"; then
+    if [[ "$was" == under* ]]; then portainer "$own_net; $other_key"; else portainer "$own_net"; docker run -d --name other --network torproxy "$img@$A" >/dev/null; fi
+    before=$(net); claim "$name" grep -q '172.31.7.254.*true,true' <<<"$before"; run --yes; expect 0 "$B" "Done."; claim "keeps them" test "$(net)" = "$before"
+    claim "after a removal there" removed_there; expect 0 "$B" ""; claim "too" test "$(net)" = "$before"
   fi
 done
 own_volume='/^volumes:/,$ s|^  arti-data:$|&\n    labels: {of: mine}|'
@@ -296,6 +308,7 @@ fi
 # What would be lost or opened needs a yes, which --yes is not.
 if start "an extra environment variable is not dropped"; then by_hand "${state[@]}" -e RUST_LOG=debug; run --yes; expect 1 "$A" "environment variable RUST_LOG"; fi
 if start "bridges are not dropped"; then by_hand "${state[@]}" -v "$top/other:/etc/arti/arti.d:ro"; run --yes; expect 1 "$A" "its own Arti configuration"; fi
+if start "a fixed address is not dropped"; then docker network create --subnet 172.31.7.0/24 torproxy >/dev/null; by_hand "${state[@]}" --network torproxy --ip 172.31.7.9; run --yes; expect 1 "$A" "fixed address 172.31.7.9"; fi
 if start "another published port is not dropped"; then by_hand "${state[@]}" -p 127.0.0.1:9150:9050; run --yes; expect 1 "$A" "published port 127.0.0.1:9150"; fi
 if start "a second address is not dropped"; then by_hand "${state[@]}" -p "$lan:9050:9050" -p "$vpn:9050:9050"; run --yes; expect 1 "$A" "$vpn: port 9050 is kept on one LAN address only"; fi
 if start "from a VPN address to the whole LAN needs the allow-list"; then by_hand "${state[@]}" -p "$vpn:9050:9050"; run --yes --lan-ip "$lan"; expect 1 "$A" "without the allow-list"; fi
@@ -337,21 +350,72 @@ for was in "docker run" Portainer; do
   fi
   if start "cut short while Docker is still stopping the old container: $was"; then
     old_proxy; docker kill -s USR1 torproxy >/dev/null; since=$(date +%s.%N); launch; poll sent 15; kill -INT -- "-$pid"; landed
-    expect 130 "$A" "putting the previous"; sleep 3; expect 130 "$A" ""; claim "and no other container is left" test "$(docker ps -a --format '{{.Names}}' | grep -vx registry)" = torproxy
+    expect 130 "$A" "putting the previous"; sleep 3; expect 130 "$A" ""; claim "and no other container is left" alone
+  fi
+  if start "nobody reads the output to its end: $was"; then
+    publish bad; old_proxy
+    # shellcheck disable=SC2016
+    env "${environment[@]}" HEALTH_TIMEOUT=3 bash -c '"$@" 2>&1; echo $? > "$top/other/rc"' - setsid -w bash "$installer" --yes --dir "$top/stacks/torproxy" </dev/null | sed '/waiting for it/q' > "$top/other/out"
+    poll test -s "$top/other/rc"; rc=$(cat "$top/other/rc"); out=$(cat "$top/other/out"); claim "$name" test "$rc" != 0; expect "$rc" "$A" "waiting for it"; claim "with its guards" same_guards
   fi
   if start "Ctrl-C while the old proxy is being put back: $was"; then
     publish bad; old_proxy; launch 2; poll said "putting the previous"; while kill -INT -- "-$pid" 2>/dev/null; do sleep 0.03; done; landed
     expect 1 "$A" "putting the previous"; claim "with its guards" same_guards
   fi
 done
+half=0123456789ab_torproxy   # what Compose calls the new container at first
+if start "cut short while Docker is still making the new container"; then # which it goes on with when its client is gone
+  portainer; at "$up" 'touch "$top/other/begun"; setsid bash -c '\''sleep 1; "$REAL_DOCKER" create --name '"$half --label com.docker.compose.project=torproxy $img@$B"'; touch "$top/other/ended"'\'' > /dev/null 2>&1 & wait $!; exit'
+  launch; poll test -e "$top/other/begun"; kill -INT -- "-$pid"; landed; poll test -e "$top/other/ended"
+  expect 130 "$A" "putting the previous image back"; claim "with its guards" same_guards; claim "and no other container is left" alone
+fi
 if start "Compose does not get to the old container"; then
-  portainer; id=$(docker container inspect -f '{{.Id}}' torproxy); echo "compose -p torproxy -f $file up -d" > "$top/fail"; run --yes; expect 1 "$A" "putting the previous image back"
+  portainer; id=$(docker container inspect -f '{{.Id}}' torproxy); at "$up" "$fails"; run --yes; expect 1 "$A" "putting the previous image back"
   claim "it is not replaced" test "$(docker container inspect -f '{{.Id}}' torproxy)" = "$id"
 fi
 if start "an image that never works: docker run on the network of a stack that is gone"; then
   portainer; docker rm -f torproxy >/dev/null; publish bad; by_hand "${state[@]}" --network torproxy; run --yes; expect 1 "$A" "putting the previous container back"
 fi
-if start "a command that fails halfway"; then echo "rename torproxy torproxy-replaced" > "$top/fail"; by_hand "${state[@]}"; run --yes; expect 1 "$A" "putting the previous container back"; fi
+if start "a command that fails halfway"; then at "rename torproxy torproxy-replaced" "$fails"; by_hand "${state[@]}"; run --yes; expect 1 "$A" "putting the previous container back"; fi
+if start "the disk with the stack is full by then"; then
+  publish bad; portainer; mkdir "$top/stacks"; mount -t tmpfs -o size=256k tmpfs "$top/stacks"; launch 8; poll said "waiting for it"
+  cat /dev/zero > "$top/stacks/filler" 2>/dev/null || true; landed; expect 1 "$A" "putting the previous image back"; claim "with its guards" same_guards; umount "$top/stacks"
+fi
+if start "the new container is still there when the old one comes back"; then
+  publish bad; by_hand "${state[@]}"; at "compose * down" "$fails"; run --yes; expect 1 "$A" "putting the previous container back"; claim "but not in the end" alone
+fi
+# What the undo can't do, it says.
+id() { docker container inspect -f '{{.Id}}' torproxy; }
+if start "the old container doesn't get its name back"; then publish bad; by_hand "${state[@]}"; at "rename $(id) torproxy" "$fails"; run --yes; container=torproxy-replaced expect 1 "$A" "is still called torproxy-replaced"; fi
+if start "the old container doesn't start"; then publish bad; by_hand "${state[@]}"; at "start $(id)" "$fails"; run --yes; expect 1 "" "that failed; look at"; fi
+if start "the old image doesn't start"; then publish bad; portainer; at "compose *old.yaml up -d" "$fails"; run --yes; expect 1 "" "redeploy the stack from its manager"; fi
+
+# A power cut leaves no time for an undo. The next run says what to do, and that is enough.
+follow() { # do as the output says and run again, until it asks for nothing more
+  local todo _
+  for _ in 1 2 3 4; do
+    [[ "$rc" != 0 ]] || return 0
+    if [[ "$out" == *"Move that file away"* ]]; then mv "$file" "$file.away"; else
+      todo=$(grep -oE '\(docker [^),]*' <<<"$out" | sed -n '1s/^(//p')
+      [[ -n "$todo" ]] && bash -c "$todo" >/dev/null 2>&1 </dev/null || return 1
+    fi
+    run --yes
+  done
+  return 1
+}
+power_cut() { # TIME COMMAND SCRIPT: everything ends when docker is called with COMMAND, after SCRIPT
+  start "a power cut when $1: $was" || return 0
+  old_proxy; at "$2" "$3; $ends"; launch; landed; rm "$top/at"; run --yes; claim "$name" follow
+  expect 0 "$B" "Done."; claim "with its guards" same_guards; claim "and no other container is left" alone
+}
+was="docker run"
+power_cut "the old container has stopped" "stop torproxy" "$works"
+power_cut "the old container has made way" "rename torproxy torproxy-replaced" "$works"
+power_cut "the new one is made" "$up" "\"\$REAL_DOCKER\" compose -p torproxy -f $file create"
+power_cut "the new one has started" "$up" "$works"
+was=Portainer
+power_cut "the new one is made" "$up" "\"\$REAL_DOCKER\" create --name $half $img@$B"
+power_cut "the old one is gone" "$up" "$works; \"\$REAL_DOCKER\" stop torproxy; \"\$REAL_DOCKER\" rename torproxy $half"
 
 # Trouble that can be seen before the old proxy stops.
 if start "a container that stopping would delete is refused"; then docker run -d --rm --name torproxy "${state[@]}" "$img@$A" >/dev/null; run --yes; expect 1 "$A" "started with --rm"; fi
@@ -362,6 +426,10 @@ if start "a port that something else uses is refused"; then
   run --yes --lan-ip "$lan"; kill "$pid"; wait "$pid" 2>/dev/null || true; expect 1 "$A" "port 9050 is already in use on $lan"
 fi
 if start "a container left by an earlier run is refused"; then by_hand "${state[@]}"; docker create --name torproxy-replaced "$img@$A" >/dev/null; run --yes; expect 1 "$A" "left from an earlier run"; claim "before it writes files" test ! -e "$file"; fi
+if start "a compose project of the same name is not taken over"; then
+  stack "$top/other/torproxy/compose.yaml" "/container_name:/d; s|    name: torproxy|    name: mine|"; docker compose -f "$top/other/torproxy/compose.yaml" up -d >/dev/null 2>&1
+  run --yes; container=torproxy-torproxy-1 expect 1 "$A" "already: torproxy-torproxy-1"
+fi
 if start "a file that is not the container's is refused"; then stack "$file"; by_hand "${state[@]}"; run --yes; expect 1 "$A" "does not come from it"; fi
 
 if start "a network called torproxy that was made by hand is joined"; then
