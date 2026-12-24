@@ -23,11 +23,12 @@ Not filtered: clients on the host itself using `127.0.0.1:9050`, and containers 
 
 The rules match the published port on every interface. A host with Ethernet and Wi-Fi on the same LAN answers for either address on both interfaces, so a rule tied to one interface leaves the other open (earlier versions of this script did that; re-running the current one replaces the old rule).
 
-It fails closed. `ALLOW` is validated first and the chain is replaced atomically, so a typo can't leave a chain without its final `DROP`. With missing or invalid settings the script installs a chain that drops every LAN client and exits non-zero; clients on `127.0.0.1` keep working.
+It fails closed. Every setting is validated first and the chain is replaced atomically, so a typo can't leave a chain without its final `DROP`. With a missing or invalid setting, or when iptables refuses the rules, the script installs a chain that drops every LAN client and exits 1; clients on `127.0.0.1` keep working. Exit 3 means that not even that could be installed, so the port may be open. Either way the unit shows as failed.
 
 ## Install (Raspberry Pi OS / Debian, Docker's default iptables backend)
 
 ```sh
+cd deploy/lan-firewall     # in a clone of this repository
 sudo install -m 0755 torproxy-lan-firewall.sh /usr/local/sbin/
 sudo install -m 0644 torproxy-lan-firewall.service /etc/systemd/system/
 sudo install -m 0644 torproxy-lan-firewall.default /etc/default/torproxy-lan-firewall
@@ -38,7 +39,7 @@ sudo systemctl enable --now torproxy-lan-firewall
 
 Set `ALLOW` to the specific clients that should use the proxy, and give those clients DHCP reservations. Every device inside an allowed CIDR can use your Tor client, so avoid allowing the whole subnet. Leave `IFACE` unset.
 
-The unit runs before `docker.service` and is `PartOf` it, so the rules are in place before Docker publishes the port at boot and are re-applied when Docker restarts. If the unit fails, the port is closed to the LAN and the unit shows in `systemctl --failed`.
+The unit runs before `docker.service` and is `PartOf` it, so the rules are in place before Docker publishes the port at boot and are re-applied when Docker restarts. If the unit fails on a bad setting, the port is closed to the LAN and the unit shows in `systemctl --failed`.
 
 ## Publish the port
 
@@ -56,7 +57,15 @@ Keep the `127.0.0.1:9050:9050` line too. Use explicit IPv4 addresses only, never
 sudo sh -c '. /etc/default/torproxy-lan-firewall; export ALLOW PORT IFACE BRIDGE; /usr/local/sbin/torproxy-lan-firewall.sh check'
 ```
 
-`check` exits 1 if a listener on the port is a wildcard (`0.0.0.0`, `*` or `[::]`), if the chain is missing or doesn't end in `DROP`, if either hook is missing, or if `IFACE` names an interface that doesn't exist. Then test from the network:
+`check` exits 1 if:
+
+- a listener on the port is a wildcard (`0.0.0.0`, `*` or `[::]`) or an IPv6 address;
+- the chain is missing or doesn't end in `DROP`, or either hook is missing;
+- a rule that runs before the allow-list may let other clients in (Tailscale puts a chain of its own at the top of `FORWARD`, for example);
+- `IFACE` names an interface that doesn't exist;
+- `BRIDGE` is set and its rules are missing, or the stack is up without a bridge of that name.
+
+Then test from the network:
 
 ```sh
 # From an allowed client: should print IsTor=true
@@ -76,7 +85,7 @@ Setting `BRIDGE` stops containers on the `torproxy` network from opening connect
 1. In the stack, uncomment `driver_opts: com.docker.network.bridge.name: br-torproxy` on the `torproxy` network and redeploy. Docker recreates the network, so stop the stacks that join it first.
 2. Set `BRIDGE=br-torproxy` in `/etc/default/torproxy-lan-firewall` and `sudo systemctl restart torproxy-lan-firewall`.
 
-This applies to every container on that network. A container that joins it to use the proxy and also needs the LAN must have a second network for that.
+This applies to every container on that network. A container that joins it to use the proxy and also needs the LAN must have a second network for that. That includes DNS: with a resolver at a private address (the router, Pi-hole), names no longer resolve for containers that are on this network only. Arti doesn't need DNS, and a client that uses `socks5h://` leaves it to the proxy.
 
 ## Remove
 
@@ -89,14 +98,15 @@ Unpublish the LAN port in the stack first.
 
 ## Tested
 
-On Docker 29.10 with `iptables` 1.8.10 (nf_tables), using network namespaces as a LAN on which the host has two interfaces (192.168.77.10 and .11):
+`ci/test-lan-firewall.sh` runs in CI, with the real `iptables`: the rules, every kind of bad setting, `check`, `remove`, and real connections through a small network of namespaces.
 
-- **The bypass this version closes:** with the previous single-interface rule, a client outside `ALLOW` connected through the second interface. With the current script it times out, by static neighbour entry and by normal ARP.
-- **Allow-list:** an allowed client connects; loopback clients are unaffected.
+By hand as well, with Docker 29.10, `iptables` 1.8.10 (nf_tables), the published image and a LAN on which the host has two interfaces:
+
+- **Allow-list:** an allowed client connects. Another one times out, through the second interface too (without the rules it connects through either). Clients on the host's loopback are unaffected.
 - **Containers:** one on another Docker network is dropped at the host's published address; one on the `torproxy` network reaches the proxy directly.
-- **Failing closed:** a mistyped address, `0.0.0.0/0`, an empty `ALLOW` and an IPv6 entry each exit 1 and leave a drop-all chain; the previously allowed client is then blocked and loopback still works.
 - **`BRIDGE`:** from the proxy's network, a LAN host, a host service and a container on another network are unreachable; a public address, the allowed LAN client and a peer on the same network still work.
-- **Persistence:** the rules survive a dockerd restart, and a simulated boot (empty ruleset, script before dockerd) gives the same results.
+- **Persistence:** the same results after a dockerd restart, and after a simulated boot (empty ruleset, script before dockerd).
+- **A mistyped address:** exit 1, the client that was allowed is blocked, and loopback still works.
 - **`check`** passes in the good state; **`remove`** leaves no rules.
 
 Not tested: the unit under systemd on a Pi, ufw or firewalld alongside these rules, and IPv6 (not supported: publish on IPv4 only).
