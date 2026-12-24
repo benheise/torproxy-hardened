@@ -166,12 +166,14 @@ t "closed: two ports, the first" closes 9050 PORT=9050,9150
 t "closed: two ports, the second" closes 9150 PORT=9050,9150
 t "closed: a port with its protocol" closes 9150 PORT=9150/tcp
 t "closed: a port with its address" closes 9150 PORT=192.168.1.53:9150
-not_the_address() { PORT=192.168.1.53:9150 exits 1 fw apply; [[ "$(number_of 'port \(192\|168\|1\|53\) ')" == 0 ]]; }
+closes_only() { PORT=$1 exits 1 fw apply; [[ "$(rules INPUT | sed -n 's/.*--dport \([0-9]*\) .*/\1/p' | sort -n | paste -sd' ')" == "$2" ]]; }
 the_port_it_had() {
   PORT=9150 fw apply; PORT=x exits 1 fw apply; closed 9150; closed 9050
   PORT=9150 fw apply; [[ "$(number_of 9050)" == 0 && "$(number_of 'port 9150 ')" == 2 ]]
 }
-t "and not the numbers of the address" not_the_address
+t "and not the numbers of the address" closes_only 192.168.1.53:9150 "9050 9150"
+t "nor those of an IPv6 address" closes_only "[2001:db8::53]:9150" "9050 9150"
+t "but also a list in brackets" closes_only "[9150, 9250]" "9050 9150 9250"
 t "closed: the port that the rules were for, until PORT is right again" the_port_it_had
 t "closed: no such port" closes 9050 PORT=99999
 t "closed: two interfaces" closes 9050 "IFACE=eth0 wlan0"
@@ -239,6 +241,8 @@ t "check fails when INPUT accepts a range with our port first" broken "--dports 
 t "check passes when INPUT accepts other ports first" harmless iptables -w -I INPUT -p tcp -m multiport --dports 22,80:90 -j ACCEPT
 t "or loopback" harmless iptables -w -I INPUT -i lo -j ACCEPT
 t "or another protocol" harmless iptables -w -I INPUT -p udp -j ACCEPT
+t "check fails when it accepts our port first, whatever the comment says" broken 'or -i lo too" -j ACCEPT' iptables -w -I INPUT -p tcp --dport 9050 -m comment --comment 'was "-j DROP", or -i lo too' -j ACCEPT
+t "check passes with a rule that only counts" harmless iptables -w -I INPUT -s 192.168.1.0/24
 t "check fails when another chain runs before DOCKER-USER" broken "FORWARD -j ts-forward" sh -c "iptables -w -N ts-forward; iptables -w -I FORWARD -j ts-forward"
 t "check fails when the stack is up and FORWARD skips DOCKER-USER" no_forward
 t "check passes with a listener on a LAN address" listener 192.168.1.10:9050 0

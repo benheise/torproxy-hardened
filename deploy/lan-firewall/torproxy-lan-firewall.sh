@@ -130,11 +130,12 @@ valid_settings() {
   valid_port "$PORT" || {
     say "PORT '$PORT' is not one port number" >&2
     # The default, those that the rules protect now, and every number in it that
-    # is not part of an address (192.168.1.53:9050 must not close port 53).
+    # is not part of an address (192.168.1.53:9050 must not close port 53, nor
+    # must [2001:db8::53]:9050).
     bad=1 ports=$({
       echo 9050
       jumps_to "$CHAIN" | sed -n 's/.* --\(ctorigdstport\|dport\) \([0-9]*\) .*/\2/p'
-      printf '%s\n' "$PORT" | sed 's/[0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}//g' | tr -cs '0-9' '\n' | sed 's/^0*//'
+      printf '%s\n' "$PORT" | sed 's/\[[^]:]*:[^]:]*:[^]]*\]//g; s/[0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}//g' | tr -cs '0-9' '\n' | sed 's/^0*//'
     } | while read -r p; do ! valid_port "${p:-0}" || echo "$p"; done | sort -nu)
   }
   valid_name "$IFACE" || { bad=1; say "IFACE '$IFACE' is not one interface name" >&2; IFACE=""; }
@@ -223,13 +224,16 @@ case $cmd in
     # A rule ahead of ours that accepts or returns, or jumps to a chain that may
     # accept, decides first: tailscaled puts its ts-forward chain at the top of
     # FORWARD, for example. Harmless are those that can't let such a connection
-    # in: they drop, or are for loopback, another protocol, another port of this
-    # host, or connections that our rule let in before.
+    # in: they only count, or drop, or are for loopback, another protocol, another
+    # port of this host, or connections that our rule let in before.
     ahead=$({ before FORWARD DOCKER-USER; before DOCKER-USER "$CHAIN"; before INPUT "$CHAIN"; } | awk -v port="$PORT" -v ours="^($EGRESS|$TO_HOST)\$" '
       function other_port(list,   n, i, r, p) { # none of 22 or 22,80:90 is ours
         n = split(list, r, ","); for (i = 1; i <= n; i++) { split(r[i] ":" r[i], p, ":"); if (p[1] <= port + 0 && port + 0 <= p[2]) return 0 }
         return 1 }
       $1 == "-A" {
+        rule = $0
+        gsub(/"([^"\\]|\\.)*"/, "")   # a comment, whose words may look like options
+        if (!/ -[jg] /) next
         for (i = 3; i < NF; i++) {
           if ($i == "-j" && ($(i+1) ~ /^(DROP|REJECT|LOG|NFLOG|MARK|CONNMARK)$/ || $(i+1) ~ ours)) next
           if ($(i-1) == "!") continue
@@ -238,7 +242,7 @@ case $cmd in
           if ($i ~ /^--(ct)?state$/ && $(i+1) ~ /^(RELATED|ESTABLISHED|,)+$/) next
           if ($2 == "INPUT" && $i ~ /^--dports?$/ && other_port($(i+1))) next
         }
-        print
+        print rule
       }')
     if [ -n "$ahead" ]; then
       fail "these rules run before the allow-list and may let other clients in:"
