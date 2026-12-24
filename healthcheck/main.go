@@ -25,16 +25,25 @@ const (
 
 var version = "dev"
 
+// timeout is for the whole request. It ends before Docker's own limit for a
+// health check (30 s, see the Dockerfile), which would leave no message.
+var timeout = 25 * time.Second
+
 func main() {
-	if len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version") {
-		fmt.Println(version)
-		return
+	os.Exit(run(os.Args[1:], os.Stdout))
+}
+
+func run(args []string, out io.Writer) int {
+	if len(args) > 0 && (args[0] == "version" || args[0] == "--version") {
+		fmt.Fprintln(out, version)
+		return 0
 	}
 	ok, msg := check(envOr("HEALTHCHECK_URL", defaultURL), envOr("HEALTHCHECK_PROXY", defaultProxy))
-	fmt.Println(msg)
+	fmt.Fprintln(out, msg)
 	if !ok {
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func check(target, proxyURL string) (bool, string) {
@@ -52,7 +61,12 @@ func check(target, proxyURL string) (bool, string) {
 	if strings.HasSuffix(u.Hostname(), ".onion") {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
-	client := &http.Client{Transport: tr, Timeout: 25 * time.Second}
+	client := &http.Client{Transport: tr, Timeout: timeout}
+	if target != defaultURL {
+		// Any answer proves that the proxy carries traffic. Following a redirect
+		// would judge another host, and take the exception above along to it.
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	resp, err := client.Get(target)
 	if err != nil {
 		return false, "unhealthy: " + err.Error()

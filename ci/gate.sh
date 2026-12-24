@@ -14,32 +14,42 @@
 # OUTDIR/gate.txt with the result (pass, pass-no-regression or fail) and
 # OUTDIR/unrated.txt with the number of fixable, unrated findings.
 #
+# Any other exit status means that there is no result: a report is missing, cut
+# short or not what the scanner writes. That is not a pass, and no reason to
+# compare with the published image either.
+#
 # No-regression mode: BASELINE is a ci/scan.sh output directory for the image
 # that is currently published (same platform). When it is set, the gate still
 # reports every blocking finding, but fails only on findings the published
 # image does not already have. A candidate that is no worse than what users
 # run today must be able to ship, or a gate meant to keep images clean ends up
 # keeping the older, more vulnerable image live (and freezes base-image and
-# Arti updates with it).
+# Arti updates with it). The published image has a finding if a scanner reports
+# the same vulnerability in the same package there.
 set -euo pipefail
+shopt -s inherit_errexit   # a jq that fails inside "$(...)" stops the script too
 
 out=${1:?usage: gate.sh OUTDIR [ALLOWLIST]}
 allowlist=${2:-$(dirname "$0")/allowlist.txt}
 baseline=${BASELINE:-}
 today=$(date -u +%F)
 
-for f in trivy.json grype.json; do
-  [[ -s "$out/$f" ]] || { echo "gate.sh: missing $out/$f" >&2; exit 2; }
-  if [[ -n "$baseline" && ! -s "$baseline/$f" ]]; then
-    echo "gate.sh: BASELINE=$baseline has no $f" >&2; exit 2
-  fi
+rm -f "$out/gate.txt"
+
+# A report without findings must be a scan that found none. (-s: for an empty
+# file, "jq -e" of jq 1.6 succeeds.)
+for dir in "$out" ${baseline:+"$baseline"}; do
+  jq -es 'length == 1 and (.[0] | .SchemaVersion == 2 and (.Results | type == "array" and length > 0))' "$dir/trivy.json" >/dev/null \
+    || { echo "gate.sh: $dir/trivy.json is missing or not a complete Trivy report" >&2; exit 2; }
+  jq -es 'length == 1 and (.[0] | (.matches | type == "array") and (.distro.name // "") != "")' "$dir/grype.json" >/dev/null \
+    || { echo "gate.sh: $dir/grype.json is missing or not a complete Grype report" >&2; exit 2; }
 done
 
 # Allowlist: "ID YYYY-MM-DD reason...". Expired or malformed lines don't apply.
 declare -A allowed=()
 expired=()
 if [[ -f "$allowlist" ]]; then
-  while read -r id expiry reason; do
+  while read -r id expiry reason || [[ -n "$id" ]]; do   # also a last line without a newline
     [[ -z "${id:-}" || "$id" == \#* ]] && continue
     if [[ ! "$expiry" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ || -z "${reason:-}" ]]; then
       echo "gate.sh: ignoring malformed allowlist line for $id (need: ID YYYY-MM-DD reason)" >&2
@@ -77,18 +87,20 @@ rows() { # SCANDIR TRIVY-SEVERITIES GRYPE-SEVERITIES
     "$1/grype.json"
 }
 
-# IDs (and aliases) the published image already carries.
+# The IDs (and aliases) that the published image already carries, by package.
 declare -A carried=()
 if [[ -n "$baseline" ]]; then
-  while IFS='|' read -r _ id aliases _; do
+  found=$(fixable "$baseline")
+  while IFS='|' read -r _ id aliases _ pkg _; do
     [[ -z "${id:-}" ]] && continue
-    for x in "$id" ${aliases//,/ }; do carried[$x]=1; done
-  done <<<"$(fixable "$baseline")"
+    for x in "$id" ${aliases//,/ }; do carried["$x $pkg"]=1; done
+  done <<<"$found"
 fi
 
 blocking=()   # new findings: these fail the gate
 inherited=()  # also blocking under the strict policy, but already published
 waived=()
+found=$(fixable "$out")
 while IFS='|' read -r tool id aliases sev pkg ver fix; do
   [[ -z "${tool:-}" ]] && continue
   hit=""
@@ -99,12 +111,14 @@ while IFS='|' read -r tool id aliases sev pkg ver fix; do
   if [[ -n "$hit" ]]; then waived+=("$row allowlisted as $hit until ${allowed[$hit]%% *} |"); continue; fi
   old=""
   for candidate in "$id" ${aliases//,/ }; do
-    [[ -n "${carried[$candidate]:-}" ]] && { old=1; break; }
+    [[ -n "${carried["$candidate $pkg"]:-}" ]] && { old=1; break; }
   done
   if [[ -n "$old" ]]; then inherited+=("$row"); else blocking+=("$row"); fi
-done <<<"$(fixable "$out")"
+done <<<"$found"
 
-mapfile -t unrated_rows < <(unrated "$out" | awk -F'|' '{ printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7 }' | sort -u)
+found=$(unrated "$out" | awk -F'|' '{ printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $4, $5, $6, $7 }' | sort -u)
+unrated_rows=()
+[[ -z "$found" ]] || mapfile -t unrated_rows <<<"$found"
 echo "${#unrated_rows[@]}" > "$out/unrated.txt"
 
 if (( ${#blocking[@]} )); then result=fail

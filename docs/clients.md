@@ -19,7 +19,7 @@ For anything else, don't assume: test it with the canary below.
 
 ### Test for leaks: `scripts/dns-leak-canary.sh`
 
-Run it on the machine whose clients you want to check, while that machine uses Pi-hole as its resolver. Each test requests a fresh `canary-<random>.example.com` through the proxy, then asks Pi-hole (v6 API) whether it saw a query for that name. Through Tor, the exit resolves the name, so Pi-hole must never see it.
+Run it on the machine whose clients you want to check, while that machine uses Pi-hole as its resolver. Each test requests a fresh `canary-<random>.example.com` through the proxy, then asks Pi-hole (v6 API) whether it saw a query for that name. Through Tor, the exit resolves the name, so Pi-hole must never see it. Pi-hole lists queries with a delay, so after each client the script makes a lookup of its own and waits until that one is listed (up to `WAIT` seconds, 15 by default).
 
 ```sh
 PROXY=socks5h://192.168.1.10:9050 PIHOLE_URL=http://192.168.1.10:8080 PIHOLE_PASSWORD=... \
@@ -30,17 +30,16 @@ PROXY=socks5h://192.168.1.10:9050 PIHOLE_URL=http://192.168.1.10:8080 PIHOLE_PAS
 
 It always runs two built-in tests first:
 
-- `curl --socks5-hostname`, which must not leak;
-- `curl --socks5`, which must leak. This is a positive control: it proves the machine really resolves through Pi-hole and the check can see a leak. If the control doesn't leak, the result is inconclusive and the script exits 2.
+- `curl --socks5`, which must leak. This is a positive control: it proves the machine really resolves through Pi-hole and the check can see a leak.
+- `curl --socks5-hostname`, which must not leak.
+
+The exit status is 0 if nothing leaked, 1 if at least one client did, and 2 if the check could not be made: a setting is not valid, the control didn't leak, a client could not be started, Pi-hole stopped answering, or nothing listens at the proxy's address.
 
 What it can and can't show: the only signal is Pi-hole's query log. A leak that doesn't go through Pi-hole is invisible to it, and such a client is reported as clean: one that resolves over DNS-over-HTTPS, uses a hard-coded resolver, or goes out over IPv6 past Pi-hole. The positive control proves the machine's system resolver uses Pi-hole, not that the client under test does. For a client you don't trust to use the system resolver, also watch the wire while it runs (`sudo tcpdump -ni any 'port 53 or port 853'`) or check it on a machine whose only route out is the proxy.
 
 Then it runs each command you pass, with `{url}` and `{proxy}` filled in. The requests themselves are expected to fail; only the DNS query matters. An app password works for `PIHOLE_PASSWORD`.
 
-Tested in a sandbox against Pi-hole v6 and the default image:
-
-- `--socks5-hostname` and `-x socks5h://` don't leak;
-- `--socks5` and `-x socks5://` are each reported as `LEAK`.
+`ci/test-canary.sh` runs in CI, against a stand-in for Pi-hole. Tested in a sandbox against Pi-hole 2026.12.0 as well: `--socks5-hostname` and `-x socks5h://` don't leak; `--socks5` and `-x socks5://` are each reported as `LEAK`, also when the client gives up before Pi-hole has answered it.
 
 ## Separate unrelated activity (SOCKS usernames)
 

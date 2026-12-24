@@ -32,6 +32,11 @@ services:
       # the file format. The file must be owned by root (sudo chown root:root
       # bridges.toml) and mode 0644, or Arti exits with "Bad owner".
       # - ./bridges.toml:/etc/arti/arti.d/bridges.toml:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   arti-data:
