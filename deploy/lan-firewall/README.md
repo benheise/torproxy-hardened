@@ -23,7 +23,9 @@ Not filtered: clients on the host itself using `127.0.0.1:9050`, and containers 
 
 The rules match the published port on every interface. A host with Ethernet and Wi-Fi on the same LAN answers for either address on both interfaces, so a rule tied to one interface leaves the other open (earlier versions of this script did that; re-running the current one replaces the old rule).
 
-It fails closed. Every setting is validated first and the chain is replaced atomically, so a typo can't leave a chain without its final `DROP`. With a missing or invalid setting, or when iptables refuses the rules, the script installs a chain that drops every LAN client and exits 1; clients on `127.0.0.1` keep working. Exit 3 means that not even that could be installed, so the port may be open. Either way the unit shows as failed.
+It fails closed. Every setting is validated first, and all rules are replaced in one step, so a typo can't leave a chain without its final `DROP`. With a missing or invalid setting, or when iptables refuses the rules, the script installs a chain that drops every LAN client and exits 1; clients on `127.0.0.1` keep working. If `PORT` is the invalid one, that closes port 9050, the port that was protected until then, and every number in the value that is not part of an address. Exit 3 means that not even that could be installed, so the port may be open. Either way the unit shows as failed.
+
+The exception is an `IFACE` that doesn't exist. The interface may come up later, so the script only warns, and until then forwarded connections are not filtered. `check` fails.
 
 ## Install (Raspberry Pi OS / Debian, Docker's default iptables backend)
 
@@ -61,7 +63,8 @@ sudo sh -c '. /etc/default/torproxy-lan-firewall; export ALLOW PORT IFACE BRIDGE
 
 - a listener on the port is a wildcard (`0.0.0.0`, `*` or `[::]`) or an IPv6 address;
 - the chain is missing or doesn't end in `DROP`, or either hook is missing;
-- a rule that runs before the allow-list may let other clients in (Tailscale puts a chain of its own at the top of `FORWARD`, for example);
+- a rule that runs before the allow-list, in `FORWARD`, `DOCKER-USER` or `INPUT`, may let other clients in (Tailscale puts a chain of its own at the top of `FORWARD`, for example);
+- the stack is up, but `FORWARD` doesn't jump to `DOCKER-USER`, so nothing that Docker forwards is filtered;
 - `IFACE` names an interface that doesn't exist;
 - `BRIDGE` is set and its rules are missing, or the stack is up without a bridge of that name.
 
@@ -98,7 +101,7 @@ Unpublish the LAN port in the stack first.
 
 ## Tested
 
-`ci/test-lan-firewall.sh` runs in CI, with the real `iptables`: the rules, every kind of bad setting, `check`, `remove`, and real connections through a small network of namespaces.
+`ci/test-lan-firewall.sh` runs in CI, with the real `iptables`: the rules, bad settings, two runs at once, rules of other programs and of older versions of this script, `check`, `remove`, and real connections through a small network of namespaces. It also passes with `iptables-legacy`.
 
 By hand as well, with Docker 29.10, `iptables` 1.8.10 (nf_tables), the published image and a LAN on which the host has two interfaces:
 

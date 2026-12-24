@@ -33,7 +33,7 @@ It always runs two built-in tests first:
 - `curl --socks5`, which must leak. This is a positive control: it proves the machine really resolves through Pi-hole and the check can see a leak.
 - `curl --socks5-hostname`, which must not leak.
 
-The exit status is 0 if nothing leaked, 1 if at least one client did, and 2 if the check could not be made: the control didn't leak, a client could not be started, Pi-hole stopped answering, or nothing listens at the proxy's address.
+The exit status is 0 if nothing leaked, 1 if at least one client did, and 2 if the check could not be made: a setting is not valid, the control didn't leak, a client could not be started, Pi-hole stopped answering, or nothing listens at the proxy's address.
 
 What it can and can't show: the only signal is Pi-hole's query log. A leak that doesn't go through Pi-hole is invisible to it, and such a client is reported as clean: one that resolves over DNS-over-HTTPS, uses a hard-coded resolver, or goes out over IPv6 past Pi-hole. The positive control proves the machine's system resolver uses Pi-hole, not that the client under test does. For a client you don't trust to use the system resolver, also watch the wire while it runs (`sudo tcpdump -ni any 'port 53 or port 853'`) or check it on a machine whose only route out is the proxy.
 

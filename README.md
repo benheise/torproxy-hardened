@@ -153,7 +153,7 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 | Job | Pull request | `main` (push, schedule, manual) |
 |---|---|---|
 | Resolve and verify base images | resolve the four Chainguard bases to digests; verify Chainguard's signature, that it names the right repository, and that the image is recent | same |
-| Lint | hadolint, shellcheck, the tests of every script (`ci/test-*.sh`), healthcheck `gofmt`/`go vet`/tests with the verified Go image, actionlint, zizmor (pedantic) | same |
+| Lint | hadolint, shellcheck, the script tests (`ci/test-*.sh`), healthcheck `gofmt`/`go vet`/tests with the verified Go image, actionlint, zizmor (pedantic) | same |
 | Build (amd64 and arm64 × default and bridges, native runners) | build, scan, SBOM policy, gate; the image leaves the job as an artifact. **No registry credentials and no write permission on any event.** | same, from a fresh no-cache build |
 | Upload scan results | Trivy and Grype SARIF to code scanning (reporting only) | same |
 | Push (main only) / Push rehearsal (pull requests) | the scripts of the next steps push both platforms of the default image to a throwaway registry inside the job, then index, sign (with a throwaway key), attest, verify and tag them | checks the archive has the scanned image's layers, then pushes it **by digest only** (skopeo) |
@@ -161,7 +161,7 @@ The Chainguard base images use the free `:latest` tags, which are rebuilt contin
 | Publish (per variant) | — | index, sign, attest, verify, then move the versioned tags |
 | Release (`release` environment) | — | after approval: verify again, skip if the tag already points at a newer image, then move `latest` / `bridges` |
 
-The linters and script tests run beside the builds, and the scanners and their databases are fetched while the image builds. Nothing is pushed unless Lint passed.
+The linters and script tests run beside the builds, and the scanners and their databases are fetched while the image builds. Nothing is pushed unless Lint passed. Built images are kept for one day, so to repeat a failed Lint on `main` later than that, re-run all jobs.
 
 The two variants ship independently: push, smoke, publish and release each check their own variant's jobs (`ci/require-jobs.sh`). A failure in the bridges variant, whose dependency tree is much larger, doesn't hold back `latest`. Only the push, publish and release jobs can write packages, and none of them runs on pull requests.
 
@@ -171,7 +171,7 @@ The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from
 
 If the strict gate blocks, the job scans the image currently published under the variant's floating tag (same platform) and re-runs the gate in no-regression mode (`BASELINE=dir ci/gate.sh`): only findings the published image doesn't already have fail the build. A candidate that is no worse than what users run today ships, and an issue ("Fixable HIGH/CRITICAL findings are being shipped") stays open until a run passes the strict gate. Two limits: the build-time govulncheck gate has no such mode, and the baseline is whatever the floating tag points at.
 
-On `main` and scheduled runs, each variant that isn't published opens (or comments on) an issue titled "Main build is failing: latest is not being updated" (or `bridges`), assigned to and mentioning the repository owner. The next run that publishes that variant closes it. A failed, rejected or expired release, and repository protections that are switched off, get their own issues the same way.
+On `main` and scheduled runs, each variant that isn't published opens (or comments on) an issue titled "Main build is failing: latest is not being updated" (or `bridges`), assigned to and mentioning the repository owner. The next run that publishes that variant closes it. A failed, rejected or expired release, repository protections that are switched off, and a rollback switch that was left on get their own issues the same way.
 
 A variant is published only if all of its own builds, pushes and smoke tests passed. `ci/publish.sh` then:
 
@@ -181,7 +181,9 @@ A variant is published only if all of its own builds, pushes and smoke tests pas
 4. Runs `scripts/verify-image.sh` against the digest. Only if every signature and attestation verifies does it move `arti-<version>` and `<YYYY-MM-DD>`, and it then checks that each tag resolves to the signed digest.
 5. The `release` job, in the `release` environment, waits for approval (once a required reviewer is configured), verifies the digest again, and only then moves `latest` and `bridges`. Releases run one at a time.
 
-No tag moves back. Each index records its commit, and a tag that points at a build of a later commit stays where it is; `latest` and `bridges` also stay on a later build of the same commit. So re-running or late-approving an old run, or building an old commit again, can't roll a tag back: such a run reports "superseded" and leaves the tag alone. If the two images can't be put in order (the current image is unsigned, or its commit is not in the history of `main`), the job fails instead of guessing. To go back on purpose, revert the change on `main`: the revert is a later commit. To put an earlier image itself back, set the repository variable `ALLOW_ROLLBACK` to `1` (**Settings > Secrets and variables > Actions > Variables**), re-run the release job of the run that built it, and delete the variable.
+Steps 4 and 5 don't move a tag back. Each index records its commit, and a tag that points at a build of a later commit, or at a later build of the same commit, stays where it is. So re-running or late-approving an old run, or building an old commit again, can't roll back what users get: such a release reports "superseded" and leaves the tag alone. If the two images can't be put in order (the current image's commit is not in the history of `main`), or the image that would stay can't be verified, the job fails instead of guessing. The `sha-<commit>` tag is only a candidate: it points at whatever run of that commit published last.
+
+To go back on purpose, revert the change on `main`: the revert is a later commit. To put an earlier image itself back, set the repository variable `ALLOW_ROLLBACK` to `1` (**Settings > Secrets and variables > Actions > Variables**), re-run the release job of the run that built it, and delete the variable. While it is set, every run warns, and the issue about repository protections is open.
 
 Where the results go:
 
@@ -206,7 +208,7 @@ Both scanners were tested to suppress the `rsa` finding this way, by platform di
 
 ### Reproducibility
 
-Main-branch builds set `SOURCE_DATE_EPOCH` to the commit time and use BuildKit's `rewrite-timestamp`. That way, file times and the image creation time don't depend on when the build ran. A consequence: an image's "created" time is its commit's time, even for a weekly rebuild. The files the build adds all carry one fixed date, so a layer whose content did not change is the same layer as in the last release, and an update doesn't download it again.
+Main-branch builds set `SOURCE_DATE_EPOCH` to the commit time and use BuildKit's `rewrite-timestamp`. That way, file times and the image creation time don't depend on when the build ran. A consequence: an image's "created" time is its commit's time, even for a weekly rebuild. The files the build adds all carry one fixed date, so a layer whose content did not change is the same layer as in the last release. A host whose Docker uses the containerd image store (the default for new installations since Docker 29) doesn't download it again; with the older storage drivers, it does whenever the base image changed.
 
 `.github/workflows/repro.yml` (twice a month, or on demand) checks the published image, not just the build:
 
@@ -226,7 +228,7 @@ This checks the index against its digest, the keyless signature on it and on eac
 
 - **Release approvals** (not on by default): in **Settings > Environments**, open `release`, add yourself under **Required reviewers**, and limit **Deployment branches** to `main`. Until a reviewer is set, the release job runs without waiting and a push to `main` is built, signed and released with no human step. GitHub notifies reviewers when a run is waiting; approve it from the run page.
 - **Branch ruleset on `main`** (not on by default): `.github/rulesets/main.json` requires a pull request and the CI checks (from GitHub Actions only), and blocks force pushes and deletion. Load it with **Settings > Rules > Rulesets > New ruleset > Import a ruleset**, or `gh api -X POST repos/<owner>/<repo>/rulesets --input .github/rulesets/main.json`.
-- **What those two do and don't give you**: the build workflow keeps an issue ("Repository protections are not switched on") open while either is missing. Even with both on, they don't stop someone holding your own credentials: an admin token can merge its own pull request and approve its own release. If automation or AI agents act in this repository, give them a separate identity (a fine-grained token or GitHub App with contents and pull-request access only), so that the approval is a check by a person.
+- **What those two do and don't give you**: the build workflow keeps an issue ("Repository protections are not switched on") open while either is missing or `ALLOW_ROLLBACK` is set. Even with both on, they don't stop someone holding your own credentials: an admin token can merge its own pull request and approve its own release. If automation or AI agents act in this repository, give them a separate identity (a fine-grained token or GitHub App with contents and pull-request access only), so that the approval is a check by a person.
 - Actions only needs the default read-only `GITHUB_TOKEN`; each job requests what it uses. The workflow sets `permissions: {}` and pins every action to a commit SHA, and Dependabot (`.github/dependabot.yml`) keeps those pins current with a 7-day cooldown.
 - The first publish creates a private GHCR package. Make it public in the package settings if you want anonymous pulls. It links to the repository through the `org.opencontainers.image.source` label.
 - `ubuntu-24.04-arm` runners are free on public repositories. On private repositories they have 2 vCPUs and use the plan's included Actions minutes.

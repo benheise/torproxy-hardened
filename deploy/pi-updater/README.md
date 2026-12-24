@@ -10,7 +10,7 @@ cd torproxy-hardened
 sudo bash deploy/pi-updater/install.sh
 ```
 
-The installer finds the running torproxy and asks before it changes it. A compose file on this host stays where it is. With `MODE=update`, an update that is due is installed only after you confirm it. A stack in Portainer's database is moved to `/opt/stacks/torproxy/compose.yaml` under the same project name, so Tor's guards are kept. With no torproxy running, it installs one. It then installs cosign (pinned by hash) if needed, runs the updater once and enables the timer. A new or moved stack starts on the newest verified image right away; the waiting time below applies to later updates. If the new container doesn't reach Tor, or the installer is interrupted (Ctrl-C, a closed SSH session), it puts the old proxy back. `--help` lists the options, for example `--soak-hours`, `--update-time`, `--notify URL` and `--mode notify`.
+The installer finds the running torproxy and asks before it changes it. A compose file on this host stays where it is. With `MODE=update`, an update that is due is installed only after you confirm it. A stack in Portainer's database is moved to `/opt/stacks/torproxy/compose.yaml` under the same project name, so Tor's guards are kept. With no torproxy running, it installs one. It then installs cosign (pinned by hash) if needed, runs the updater once and enables the timer. A new or moved stack starts on the newest verified image right away; the waiting time below applies to later updates. If the new container doesn't reach Tor, or the installer is interrupted (Ctrl-C, a closed SSH session), it puts the old proxy back, on the ports it had. `--help` lists the options, for example `--soak-hours`, `--update-time`, `--notify URL` and `--mode notify`.
 
 | To | Run |
 |---|---|
@@ -34,12 +34,12 @@ The installer finds the running torproxy and asks before it changes it. A compos
 2. It reads the digest the deployment pins. If they match, it stops.
 3. It runs `scripts/verify-image.sh` on the new digest. That checks the cosign signature, the SBOM and vulnerability attestations, and the GitHub build provenance, all made by this repository's `build.yml` on `main`. If anything fails, it stops and reports; the deployment is not touched.
 4. It refuses a rollback and a variant swap:
-   - A valid signature only proves the pipeline built an image at some point. Every image this repository has ever published still verifies, including ones with known vulnerabilities. So the new image's signed scan time must be later than the newest one this host has deployed (kept in `/var/lib/torproxy-updater`). A tag that was moved back is refused. When the running image has no scan time that verifies, the new image must be at most 21 days old instead.
+   - A valid signature only proves the pipeline built an image at some point. Every image this repository has ever published still verifies, including ones with known vulnerabilities. So the new image's signed scan time must be later than the newest one this host has deployed, also by hand (kept in `/var/lib/torproxy-updater`). A tag that was moved back is refused. When the running image has no scan time that verifies, the new image must be at most 21 days old instead.
    - The image must be the variant the deployment follows (`default` for `latest`, `bridges` for `bridges`).
 5. It waits until the image is `MIN_RELEASE_AGE_HOURS` (48) old, counted from its first signed scan (a rebuild that changes nothing attests the same image again, which doesn't restart the wait). That leaves time to notice an unexpected or bad build.
 6. With `MODE=update`, it checks that the running proxy reaches Tor. If it doesn't, a new image couldn't be judged, so the run stops and reports (`FORCE=1` updates anyway). It pulls the image, rewrites the digest, redeploys, and waits for the new container to pass its healthcheck (it runs the check itself every few seconds, so it doesn't depend on when Docker next runs it). If it doesn't within `HEALTH_TIMEOUT`, it redeploys the previous digest. If the previous image then works, the failed one is not tried again on this host. If that fails too, Tor or the network is down and the update is retried the next day, and so is an image whose container could not even be created. With `MODE=notify`, it only reports that a verified update is available.
 
-A run cut short after the switch (power loss, reboot) is finished by the next one: it checks the new image then, and rolls back if it fails. The image before the current one stays on the host for a rollback by hand; the one before that is removed.
+A run cut short after the switch (power loss, reboot) is finished by the next one: it checks the new image then, and rolls back if it fails. A container that Compose was still replacing at that moment gets its name back first. The image before the current one stays on the host for a rollback by hand; the one before that is removed.
 
 It reports a failure when the container runs something other than the pinned digest, and, on a run that installs nothing, when the running proxy does not reach Tor. A line in `/etc/torproxy-updater.env` that isn't `KEY=VALUE` stops the run: it could be the one that says `MODE=notify`.
 
@@ -97,7 +97,7 @@ A deliberate rollback: put the older digest in the compose file yourself and red
 
 ## Moving from Portainer to a compose file
 
-`install.sh` does this for the default stack. It refuses a stack with other containers in it, one with bridges, and a container started with `--rm`. When the container has settings that `deploy/stack.yml` lacks (environment variables, networks, ports, mounts, a second LAN address), it lists them and goes on only if you agree to lose them. Move such a stack by hand:
+`install.sh` does this for the default stack. It refuses a stack with other containers in it, one with bridges, and a container started with `--rm`. When the container has settings that `deploy/stack.yml` lacks (environment variables, networks, ports, mounts, a second LAN address), it lists them and goes on only if you agree to lose them. A Docker network `torproxy` that you made yourself is left as it is, and the new stack joins it (`external: true`). To move a stack by hand:
 
 1. Copy the stack's compose text to `/opt/stacks/torproxy/compose.yaml`, and its environment variables to `/opt/stacks/torproxy/.env` (mode 600).
 2. Stop the stack in Portainer without removing its volumes, then `docker compose -p torproxy up -d` in that directory (or deploy the project from the new manager). The same project name reuses the `arti-data` volume, so the proxy keeps its guards.
@@ -108,8 +108,8 @@ A deliberate rollback: put the older digest in the compose file yourself and red
 In CI, on every change:
 
 - **`ci/test-verify-image.sh`:** an image that passes, and every way it can fail: unsigned, signed by another repository, a missing attestation, a registry that answers with something else.
-- **`ci/test-updater.sh`:** updates, every refusal (signature, rollback, variant, age), rollbacks, a Tor outage during an update, runs killed halfway and a damaged compose file, for both backends. Docker and Portainer's API are stand-ins.
-- **`ci/test-installer.sh`:** a new stack, one moved from a manager, a `docker run` container replaced, settings that would be lost, an image that never works, and an installer killed halfway. Docker and the registry are real; the image and its signature are stand-ins.
+- **`ci/test-updater.sh`:** updates, every refusal (signature, rollback, variant, age), an image deployed by hand, rollbacks, a Tor outage during an update, runs killed halfway, a full disk and a damaged compose file, for both backends. Docker and Portainer's API are stand-ins.
+- **`ci/test-installer.sh`:** a new stack, one moved from a manager, a `docker run` container replaced, settings that would be lost, an image that never works or isn't signed, and an installer interrupted or killed halfway. Docker and the registry are real; the image and its signature are stand-ins. (By hand on Docker 28.0 with Compose 2.38 and on Docker 29.10 with Compose 5.8.)
 
 In a sandbox as well (Docker 29.10, amd64), with the published images and their signatures, and the Tor check simulated because the sandbox can't reach Tor: a new stack and a second run; an update from an older image, with a compose file owned by another user; a tag moved back, and the other variant, both refused; a `docker run` container put back when the new one doesn't work, and then replaced with its volume kept.
 
