@@ -15,7 +15,8 @@
 #
 # Each stage lays out what it adds to the final image in /rootfs, with one fixed
 # date on every file and folder. A layer whose content did not change is then
-# the same layer as in the last release, and an update doesn't download it again.
+# the same layer as in the last release, and a host whose Docker uses the
+# containerd image store doesn't download it again.
 
 # Base images. CI resolves each :latest tag to a digest, verifies Chainguard's
 # signature on it, and passes the image@sha256 references in (ci/resolve-bases.sh).
@@ -122,9 +123,9 @@ SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 # hadolint ignore=SC2086,DL3003,DL3062
 RUN --mount=type=secret,id=ca,required=false \
     if [ -s /run/secrets/ca ]; then { echo; cat /run/secrets/ca; } >> /etc/ssl/certs/ca-certificates.crt; fi \
- && mod="gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird@${LYREBIRD_MODULE_VERSION}" \
- && go mod download "$mod" \
- && mkdir -p /src && cp -r "$(go env GOMODCACHE)/$mod" /src/lyrebird && chmod -R u+w /src/lyrebird && cd /src/lyrebird \
+ && src="$(go mod download -json "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird@${LYREBIRD_MODULE_VERSION}" \
+      | sed -n 's/.*"Dir": "\(.*\)".*/\1/p')" \
+ && mkdir -p /src && cp -r "$src" /src/lyrebird && chmod -R u+w /src/lyrebird && cd /src/lyrebird \
  && if [ -n "${LYREBIRD_DEP_BUMPS}" ]; then go get ${LYREBIRD_DEP_BUMPS} && go mod tidy; fi \
  && go vet ./... && go test ./... \
  && go build -ldflags="-s -w -buildid= -X main.lyrebirdVersion=${LYREBIRD_VERSION}" -o /rootfs/usr/bin/lyrebird ./cmd/lyrebird \

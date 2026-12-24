@@ -66,7 +66,7 @@ case $cmd in
     image=${2:?IMAGE}; digest=${3:?DIGEST}; archive=${4:?REBUILD.tar}; arch=${5:?ARCH}
     "$here/repro-fingerprint.sh" "$archive" > rebuilt.txt
     container=$(docker create "$image@$digest")
-    trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+    trap 'docker rm -fv "$container" >/dev/null 2>&1 || true' EXIT
     mkdir -p published
     rc=0
     summary "## Rebuild of \`$image@$digest\` (linux/$arch)"

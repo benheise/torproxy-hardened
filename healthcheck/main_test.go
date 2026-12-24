@@ -170,6 +170,9 @@ func TestCheckProxyThatStalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
+	if timeout >= 30*time.Second {
+		t.Errorf("a check may take %s, longer than Docker waits for it (see the Dockerfile)", timeout)
+	}
 	defer func(d time.Duration) { timeout = d }(timeout)
 	timeout = 200 * time.Millisecond
 	ok, msg := check("https://example.org/", "socks5h://"+l.Addr().String())
@@ -194,7 +197,7 @@ func TestRun(t *testing.T) {
 	}{
 		{"healthy", " http://plain.invalid/ ", p.url, nil, 0, "healthy: http://plain.invalid/ returned HTTP 200\n"},
 		{"no proxy", "http://plain.invalid/", closed, nil, 1, "unhealthy: "},
-		{"the default URL", "", closed, nil, 1, "unhealthy: Get \"" + defaultURL},
+		{"the default URL", "", closed, nil, 1, `unhealthy: Get "https://check.torproject.org/api/ip"`},
 		{"a bad proxy", "", "127.0.0.1:9050", nil, 1, "unhealthy: bad HEALTHCHECK_PROXY"},
 		{"a bad URL", "http://%zz/", p.url, nil, 1, "unhealthy: bad HEALTHCHECK_URL"},
 		{"the version", "", closed, []string{"--version"}, 0, "dev\n"},
