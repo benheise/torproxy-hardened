@@ -78,7 +78,7 @@ done
 
 # (-E: also in functions. A failure in a subshell is reported once, by its caller.)
 trap '[ "$BASHPID" != "$$" ] || printf "\nSTOPPED: unexpected error at line %s of install.sh (command: %s)\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
-TMP=""
+TMP="" PENDING=""
 SWITCHING=0   # 1 while the old proxy is down and the new one has not worked yet
 # Every way out of this script ends here: the end, "die", a failed command,
 # Ctrl-C, a closed SSH session. A switch that was not completed is undone.
@@ -87,6 +87,7 @@ finish() { # [EXIT-CODE]
   trap '' INT TERM HUP PIPE   # not to be stopped, also without a terminal to write to
   trap - ERR EXIT
   if [ "$SWITCHING" = 1 ]; then set +e; undo; fi
+  [ -z "$PENDING" ] || [ ! -s "$PENDING" ] || warn "an update was cut short, and the proxy may be down. To finish it: sudo torproxy-update.sh"
   [ -z "$TMP" ] || rm -rf "$TMP"
   exit "$rc"
 }
@@ -203,6 +204,14 @@ ok "$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*/cosign /p'
 step "Looking for a running torproxy"
 NAME=$(conf_get CONTAINER)
 NAME=${NAME:-torproxy}
+# One run at a time, with the updater's own lock: what another run is replacing
+# would look like the remains of one that was cut short.
+STATE=${STATE_DIR:-$(conf_get STATE_DIR)}
+STATE=${STATE:-/var/lib/torproxy-updater}
+mkdir -p "$STATE"
+exec 8>"$STATE/lock-$NAME"
+flock -n 8 || die "another run of this installer, or the updater, is still at work. Wait until it has ended, then run this again. (sudo lslocks | grep lock-$NAME shows its process.)"
+PENDING=$STATE/pending-$NAME   # the updater's mark of a switch that was not finished
 # Compose makes the new container as <id>_$NAME, removes the old one and renames
 # the new one. Cut short in between, it never does the rest by itself.
 for half in $(docker ps -aq --filter "name=^[0-9a-f]{12}_$NAME\$"); do
@@ -214,9 +223,11 @@ old_json=$(docker container inspect "$NAME" 2>/dev/null) || old_json=""
 old() { jq -r "$@" <<<"$old_json"; } # [OPTION...] FILTER, on the container that is there now
 running() { [ "$(old '.[0].State.Running')" = true ]; }
 if docker container inspect torproxy-replaced >/dev/null 2>&1; then
+  # (The "stop" is for whoever gives the command a second time: it fails then, before
+  # "docker rm" gets to the proxy that is back.)
   back="docker rename torproxy-replaced torproxy && docker start torproxy"
-  running || die "an earlier run was cut short, and the proxy that ran before it is now called torproxy-replaced. Put it back (${old_json:+docker rm torproxy && }$back), then run this again."
-  die "a container torproxy-replaced is left from an earlier run that was cut short: it is the proxy that ran before that. Remove it if the new one works (docker rm torproxy-replaced), else put it back (docker rm -f torproxy && $back). Then run this again."
+  running || die "an earlier run was cut short, and the proxy that ran before it is now called torproxy-replaced. Put it back (docker stop torproxy-replaced && ${old_json:+docker rm torproxy && }$back), then run this again."
+  die "a container torproxy-replaced is left from an earlier run that was cut short: it is the proxy that ran before that. Remove it if the new one works (docker rm torproxy-replaced), else put it back (docker stop torproxy-replaced && docker rm -f torproxy && $back). Then run this again."
 fi
 # shellcheck disable=SC2016  # $l is jq's
 label() { old --arg l "$1" '.[0].Config.Labels[$l] // empty'; }
@@ -249,7 +260,7 @@ elif [ -n "$old_json" ]; then
       die "docker compose -p $PROJECT -f $FILE, which the updater runs, does not work: $(tail -n 1 "$TMP/err"). If the stack is started with other options (--env-file), put those settings in $(dirname "$FILE")/.env."
     [ "${hash##* }" = "$(label com.docker.compose.config-hash)" ] ||
       warn "$FILE (or its .env) does not describe the running container exactly; the next update will apply the differences."
-    running || die "the container $NAME is not running. Start it (docker compose -p $PROJECT -f $FILE up -d), then run this again."
+    [ -s "$PENDING" ] || running || die "the container $NAME is not running. Start it (docker compose -p $PROJECT -f $FILE up -d </dev/null), then run this again."
     ok "compose project $PROJECT, file $FILE"
   else
     if [ -n "$p" ]; then
@@ -284,7 +295,7 @@ elif [ -n "$old_json" ]; then
     extra=$(old --argjson img "$img_env" --arg net "${p}_default" '.[0]
       | (((.Config.Env // []) - $img)[] | "environment variable " + (split("=")[0])),
         (.NetworkSettings.Networks // {} | keys[] | select(. != "torproxy" and . != "bridge" and . != $net) | "network " + .),
-        (.NetworkSettings.Networks[]?.IPAMConfig.IPv4Address // empty | select(. != "") | "fixed address \(.)"),
+        (.NetworkSettings.Networks[]?.IPAMConfig // {} | .IPv4Address, .IPv6Address | select((. // "") != "") | "fixed address \(.)"),
         (.HostConfig.PortBindings // {} | to_entries[] | .key as $c | (.value // [])[]
           | select($c != "9050/tcp" or .HostPort != "9050") | "published port \(.HostIp):\(.HostPort) -> \($c)"),
         (.Mounts[].Destination | select(. != "/var/lib/arti") | "mount " + .)')
@@ -307,7 +318,7 @@ elif [ -n "$old_json" ]; then
 else
   f=$(conf_get COMPOSE_FILE)
   if [ -f "$f" ] && [ "$f" != "$FILE" ]; then
-    die "$CONF names the stack in $f, but no container \"$NAME\" exists. Start it (docker compose -p $(conf_get COMPOSE_PROJECT) -f $f up -d --force-recreate) and run this again. For a new stack instead, remove $CONF first."
+    die "$CONF names the stack in $f, but no container \"$NAME\" exists. Start it (docker compose -p $(conf_get COMPOSE_PROJECT) -f $f up -d </dev/null) and run this again. For a new stack instead, remove $CONF first."
   fi
   ok "none; a new stack will be installed in $DIR"
 fi
@@ -315,10 +326,12 @@ if [ "$PLAN" = keep ]; then
   [ -z "$LAN_IP" ] || warn "--lan-ip is ignored: the ports are set in the existing stack."
 elif [ -e "$FILE" ]; then
   [ -z "$old_json" ] || die "$FILE exists, but the container torproxy does not come from it. Move that file away, then run this again."
-  die "$FILE exists, but no container torproxy. Start it (docker compose -p $PROJECT -f $FILE up -d --force-recreate) or move that file away, then run this again."
+  others=$(docker ps -a --filter "label=com.docker.compose.project.config_files=$FILE" --format '{{.Names}}' | paste -sd' ' -)
+  [ -z "$others" ] || die "$FILE exists already, and runs as: $others. Put the name of the proxy's container into $CONF (CONTAINER=<name>), then run this again."
+  die "$FILE exists, but no container torproxy. Start it (docker compose -p $PROJECT -f $FILE up -d </dev/null) or move that file away, then run this again."
 fi
 if [ "$PLAN" = new ] || [ "$PLAN" = replace ]; then
-  others=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}' | paste -sd' ' -)
+  others=$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=torproxy --format '{{.Names}}' | paste -sd' ' -)
   [ -z "$others" ] || die "the new stack would replace these containers, which are in a compose project \"$PROJECT\" already: $others. Remove them (docker rm -f $others; their volumes stay), then run this again."
 fi
 if [ "$PLAN" = replace ] || [ "$PLAN" = move ]; then
@@ -416,16 +429,17 @@ if [ "$PLAN" != keep ]; then
   step "Starting it from $FILE"
   owner=$DIR
   [ -d "$DIR" ] || { owner=$(dirname "$DIR"); install -d -m 0755 "$DIR"; }
-  sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$digest|" "$SRC/deploy/stack.yml" >"$FILE"
+  new=$TMP/compose.yaml
+  sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$digest|" "$SRC/deploy/stack.yml" >"$new"
   if [ -n "$STATE_VOL" ]; then
-    sed -i "s|^  arti-data:\$|  arti-data:\n    # The volume of the container that ran before: it holds Tor's guards.\n    name: $STATE_VOL\n    external: true|" "$FILE"
+    sed -i "s|^  arti-data:\$|  arti-data:\n    # The volume of the container that ran before: it holds Tor's guards.\n    name: $STATE_VOL\n    external: true|" "$new"
   elif [ -n "$STATE_DIR_HOST" ]; then
-    sed -i "s|- arti-data:/var/lib/arti\$|- $STATE_DIR_HOST:/var/lib/arti|" "$FILE"
+    sed -i "s|- arti-data:/var/lib/arti\$|- $STATE_DIR_HOST:/var/lib/arti|" "$new"
   fi
   if [ "$LAN_IP" != none ]; then
     # shellcheck disable=SC2016  # the ${...} belongs to compose
-    sed -i 's|^\( *\)# - "${TORPROXY_LAN_IP:|\1- "${TORPROXY_LAN_IP:|' "$FILE"
-    grep -q '^ *- "${TORPROXY_LAN_IP:' "$FILE" || die "deploy/stack.yml has no LAN port line to switch on."
+    sed -i 's|^\( *\)# - "${TORPROXY_LAN_IP:|\1- "${TORPROXY_LAN_IP:|' "$new"
+    grep -q '^ *- "${TORPROXY_LAN_IP:' "$new" || die "deploy/stack.yml has no LAN port line to switch on."
   fi
   touch "$DIR/.env"
   chmod 0600 "$DIR/.env"
@@ -438,20 +452,23 @@ if [ "$PLAN" != keep ]; then
   # rules match. Any other is joined as it is, and so is one that Compose would
   # replace or refuse, for a subnet of its own, say.
   if bridge=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' torproxy 2>/dev/null); then
-    cp "$FILE" "$TMP/own.yaml"
+    cp "$new" "$TMP/own.yaml"
     [ -z "$bridge" ] || sed -i "s|^    # driver_opts:\$|    driver_opts:|; s|^    #   com.docker.network.bridge.name: .*|      com.docker.network.bridge.name: $bridge|" "$TMP/own.yaml"
     if [ "$PLAN" = move ] && would=$(docker compose -p "$PROJECT" --project-directory "$DIR" -f "$TMP/own.yaml" --dry-run up -d 2>&1 </dev/null) && ! grep -qi network <<<"$would"; then
-      cat "$TMP/own.yaml" >"$FILE"
+      new=$TMP/own.yaml
     else
-      sed -i '/^networks:/,$ s|^    name: torproxy$|&\n    external: true|' "$FILE"
+      sed -i '/^networks:/,$ s|^    name: torproxy$|&\n    external: true|' "$new"
       # The old manager removes it with the old stack.
       NETWORK=$(docker network inspect torproxy | jq -r '.[0] | ["docker network create -d \(.Driver)", (.Options // {} | to_entries[] | "-o \(.key)=\(.value)"),
         (.IPAM.Config // [] | .[] | "--subnet \(.Subnet)", (.Gateway // empty | "--gateway \(.)"), (.IPRange // empty | "--ip-range \(.)")),
         (if .EnableIPv6 then "--ipv6" else empty end), (if .Internal then "--internal" else empty end), (if .Attachable then "--attachable" else empty end), .Name] | join(" ")')
     fi
   fi
+  # The file gets its name only when the switch begins: a run that ends earlier leaves none.
+  cp "$new" "$FILE.tmp"
   # Whoever manages the stacks folder (Arcane as uid 65532, say) can manage this one.
-  chown --reference="$owner" "$DIR" "$FILE" "$DIR/.env"
+  chown --reference="$owner" "$DIR" "$FILE.tmp" "$DIR/.env"
+  sync "$FILE.tmp"
 
   # (Without a terminal: when a volume has settings that the file lacks, Compose
   # asks if it may delete the data in it. The answer is no, and nobody would see it.)
@@ -483,28 +500,33 @@ if [ "$PLAN" != keep ]; then
           ref=${ref:-$OLD_IMAGE}
           # and publish it where it was before, not where this run wanted it. (The
           # disk with the stack may be full, so its file is made elsewhere.)
-          sed -e "s|$IMAGE@$digest|$ref|" -e '/^    ports:$/,/^    volumes:$/{//!d}' -e "s|^    ports:\$|    ports: $OLD_PORTS|" "$FILE" >"$TMP/old.yaml"
-          out=$(up "$TMP/old.yaml") || { printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"; }
+          sed -e "s|$IMAGE@$digest|$ref|" -e '/^    ports:$/,/^    volumes:$/{//!d}' -e "s|^    ports:\$|    ports: $OLD_PORTS|" "$new" >"$TMP/old.yaml"
+          if ! out=$(up "$TMP/old.yaml"); then
+            printf '%s\n' "$out" | tail -2 | sed 's/^/    /' >&2; warn "that failed too; redeploy the stack from its manager"
+          elif [ -n "$extra" ]; then warn "it is back without the settings listed above; redeploy the stack from its manager to get them back"; fi
         fi
-        mv "$FILE" "$FILE.failed"
         ;;
       replace)
         warn "putting the previous container back"
         docker compose -p "$PROJECT" -f "$FILE" down >/dev/null 2>&1 || true
         start_old || warn "that failed; look at: docker ps -a"
-        mv "$FILE" "$FILE.failed"
         ;;
-      new)
-        docker compose -p "$PROJECT" -f "$FILE" down >/dev/null 2>&1 || true
-        mv "$FILE" "$FILE.failed"
-        ;;
+      new) docker compose -p "$PROJECT" -f "$FILE" down >/dev/null 2>&1 || true ;;
     esac
+    [ ! -e "$FILE" ] || mv "$FILE" "$FILE.failed"
+    rm -f "$PENDING"
   }
   # Docker's client would stop at a Ctrl-C while the daemon goes on, and the undo
   # would then find half of what is being made. Out of the terminal's reach it ends
   # first, and the undo comes after it.
   if setsid -w true 2>/dev/null; then docker() { setsid -w docker "$@"; }; fi
   SWITCHING=1   # from here on, every way out of this script puts the old proxy back
+  # A power cut leaves no time for that. After a move, the updater's next run goes on
+  # from this mark: it checks the new image, and goes back to the old one if it has to.
+  if [ "$PLAN" = move ] && [ -n "$old_digest" ] && [ "$old_digest" != "$digest" ]; then
+    echo "0 $digest $old_digest" >"$PENDING"; sync "$PENDING"
+  fi
+  mv "$FILE.tmp" "$FILE"
   if [ "$PLAN" = replace ]; then
     docker stop torproxy >/dev/null
     docker rename torproxy torproxy-replaced
@@ -518,6 +540,7 @@ if [ "$PLAN" != keep ]; then
     docker logs --tail 15 torproxy 2>&1 | sed 's/^/    /' >&2 || true
     die "the new container did not reach the Tor network (its last log lines are above)."
   fi
+  rm -f "$PENDING"
   SWITCHING=0
   ok "torproxy is running and reaches the Tor network"
   if [ "$PLAN" = replace ]; then docker rm torproxy-replaced >/dev/null; ok "old container removed"; fi
@@ -525,8 +548,16 @@ fi
 
 # ------------------------------------------------------------------- first run
 step "Running the updater once"
+exec 8>&-   # it takes the lock itself
+# (Not "sed", which a Ctrl-C ends. The updater still has to finish a step then, and
+# would stop halfway if nobody read what it says any more.)
+indent() { # reads to the end, even when there is no terminal left to write to
+  trap '' INT TERM HUP PIPE
+  local l
+  while IFS= read -r l || [ -n "$l" ]; do printf '    %s\n' "$l" || true; done 2>/dev/null
+}
 first_run() {
-  "$UPDATER" 2>&1 | sed 's/^/    /' ||
+  "$UPDATER" 2>&1 | indent ||
     die "the updater did not finish; its message is above. The timer was not changed. After fixing it, run this again."
 }
 # An image that is due replaces the running container: ask first. (Each check

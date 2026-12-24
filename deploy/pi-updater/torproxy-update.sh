@@ -37,8 +37,8 @@
 #      rewrites the digest and redeploys, waits for the container to report
 #      healthy, and rolls back to the previous digest if it doesn't. An image
 #      that failed while the previous one still works is not tried again on
-#      this host. A run cut short after the switch (power loss, reboot) is
-#      finished by the next run.
+#      this host. A run cut short after the switch (Ctrl-C, power loss, reboot)
+#      is finished by the next run.
 #      MODE=notify: only reports.
 # A run that installs nothing also checks the running proxy, and fails if it
 # does not reach Tor. It warns when the running image is older than STALE_DAYS,
@@ -82,7 +82,7 @@
 # told-* files, one set per CONTAINER. Delete skip-<container> to try a failed
 # image again.
 #
-# Needs: bash, curl, jq, flock, docker (buildx, compose), cosign 3.x.
+# Needs: bash, curl, jq, flock and setsid (util-linux), docker (buildx, compose), cosign 3.x.
 set -Eeuo pipefail
 
 dry_run=0 vet=0 vet_have="" check_only=0 quiet=0   # quiet: send no message and no ping
@@ -223,12 +223,12 @@ state=$STATE_DIR/deployed-$CONTAINER    # "<epoch> <digest> [<digest>]": the new
 previous=$STATE_DIR/previous-$CONTAINER # digest before that; its image is kept for a manual rollback
 skip=$STATE_DIR/skip-$CONTAINER         # digest that failed here
 checked=$STATE_DIR/checked-$CONTAINER   # "<epoch of its first scan> <digest>" of an image that passed steps 3 and 4
-pending=$STATE_DIR/pending-$CONTAINER   # "<epoch> <new digest> <old digest> [failed|refused]" while a switch is unfinished
+pending=$STATE_DIR/pending-$CONTAINER   # "<epoch> <new digest> <old digest> [failed|refused]" while a switch is unfinished (also one by install.sh, with epoch 0)
 
 # One run at a time: the timer and a run by hand must not both redeploy.
 exec 9>"$STATE_DIR/lock-$CONTAINER"
-# (The other run sends the ping.)
-flock -n 9 || { log "another run is in progress; nothing done"; quiet=1; exit 0; }
+# (The other run sends the ping. install.sh holds the lock when it asks for a --vet.)
+(( vet )) || flock -n 9 || { log "another run is in progress; nothing done"; quiet=1; exit 0; }
 work=$(mktemp -d)
 
 try_put() { # FILE TEXT: in one step, so a power loss leaves the old text or the new one
@@ -250,7 +250,7 @@ case $BACKEND in
   none) ;;
   compose)
     [[ -f "$COMPOSE_FILE" ]] || die "no compose file at $COMPOSE_FILE"
-    deployment=$COMPOSE_FILE redeploy="docker compose -p $COMPOSE_PROJECT -f $COMPOSE_FILE up -d --force-recreate, or from its manager"
+    deployment=$COMPOSE_FILE redeploy="docker compose -p $COMPOSE_PROJECT -f $COMPOSE_FILE up -d --force-recreate </dev/null, or from its manager"
     read_file() { cat "$COMPOSE_FILE"; }
     write_and_deploy() { # NEW-CONTENT
       # Every step is chained: callers test the result, which turns set -e off
@@ -271,8 +271,10 @@ case $BACKEND in
         fi
       fi
       # Not from the terminal, where Compose may ask if it can delete a volume whose
-      # settings changed, and wait. Without an answer it keeps the volume.
-      docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" up -d >/dev/null </dev/null
+      # settings changed, and wait. Without an answer it keeps the volume. And out of the
+      # reach of a Ctrl-C there, which would stop it when the old container is gone and
+      # the new one does not run yet.
+      setsid docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" up -d >/dev/null </dev/null
     }
     ;;
   portainer)
