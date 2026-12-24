@@ -4,6 +4,8 @@
 #   scripts/verify-image.sh IMAGE[:TAG|@DIGEST] [OUTDIR]
 #
 # For the multi-platform index and each platform image, checks:
+#   - that the index the registry returned is the one its digest names, so the
+#     platform images checked below are the ones that were signed
 #   - a keyless cosign signature made by this repository's build workflow
 #   - SPDX SBOM and vulnerability-report attestations from that workflow
 #   - OpenVEX attestation from that workflow, if present (images published
@@ -13,7 +15,8 @@
 #     workflow, for this repository and ref, on a GitHub-hosted runner.
 #     Checked with cosign, so it needs neither gh nor a GitHub login.
 # With OUTDIR, the verified SBOM, vulnerability report and VEX for each
-# platform are written there. Apply the VEX when scanning:
+# platform are written there, and in scans-<arch>.txt the time of every
+# verified vulnerability scan, oldest first. Apply the VEX when scanning:
 #   grype IMAGE@DIGEST --vex OUTDIR/vex-<arch>.openvex.json
 #
 #   GITHUB_REPOSITORY  owner/repo that built the image (default: from IMAGE)
@@ -26,9 +29,12 @@ set -euo pipefail
 
 ref=${1:?usage: verify-image.sh IMAGE[:TAG|@DIGEST] [OUTDIR]}
 outdir=${2:-}
+die() { echo "verify-image.sh: $*" >&2; exit 1; }
 for tool in docker cosign jq; do
   command -v "$tool" >/dev/null || { echo "verify-image.sh: $tool is required" >&2; exit 2; }
 done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 
 repo_path=${ref%@*}                          # strip @digest
 [[ "${repo_path##*/}" == *:* ]] && repo_path=${repo_path%:*}   # strip :tag
@@ -49,86 +55,97 @@ else
   echo "trust: $identity"
 fi
 
-raw=$(docker buildx imagetools inspect "$ref" --raw)
-index=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r '.digest')
-[[ "$index" == sha256:* ]] || { echo "verify-image.sh: could not resolve $ref" >&2; exit 1; }
+# buildx prints what the registry sent, also when that is not what the digest
+# names. So the digest that gets verified is computed here, from the same bytes
+# the platform images are read from (kept in a file: "$(...)" would drop a
+# final newline). Otherwise a registry could answer the request for an old,
+# signed index with a list of newer images, and the old one would pass with
+# their attestations.
+docker buildx imagetools inspect "$ref" --raw > "$tmp/index.json" || die "could not resolve $ref"
+index=sha256:$(sha256sum "$tmp/index.json" | cut -d' ' -f1)
+if [[ "$ref" == *@* && "${ref##*@}" != "$index" ]]; then
+  die "the registry answered the request for ${ref##*@} with something else ($index)"
+fi
 echo "image: $repo_path@$index"
 
-mapfile -t platforms < <(jq -r '.manifests[]?
+platforms=$(jq -r '.manifests[]?
   | select(.platform.os != "unknown" and .platform.architecture != "unknown")
-  | "\(.platform.os)/\(.platform.architecture) \(.digest)"' <<<"$raw")
-[[ ${#platforms[@]} -gt 0 ]] || { echo "verify-image.sh: $ref is not a multi-platform index" >&2; exit 1; }
+  | "\(.platform.os)/\(.platform.architecture) \(.digest)"' "$tmp/index.json") || die "$ref is not an image index"
+[[ -n "$platforms" ]] || die "$ref is not a multi-platform index"
 
 failures=0
-ok=0
-check() { # description command... ; sets ok=1 on success, never aborts
-  local what=$1; shift
-  if "$@" >/dev/null 2>&1; then
-    ok=1; echo "  ok    $what"
-  else
-    ok=0; echo "  FAIL  $what"; failures=$((failures + 1))
-  fi
+fail() { # DESCRIPTION: also prints why, from the output of the command that failed
+  local why
+  why=$(sed -n 's/^Error: //p' "$tmp/err" | sed -n 1p)
+  echo "  FAIL  $1: ${why:-$(tail -n 1 "$tmp/err")}"
+  failures=$((failures + 1))
 }
-predicate() { # type digest -> verified predicate JSON on stdout
-  # An image can carry several attestations of one type: a rebuild that
-  # reproduces the same digest is scanned and attested again. Take the newest
-  # vulnerability report (by its scan time), and the last of any other type.
-  cosign verify-attestation "${trust[@]}" --type "$1" "$repo_path@$2" 2>/dev/null \
-    | jq -s -c --arg type "$1" 'map(.payload | @base64d | fromjson | .predicate)
-        | if $type == "vuln" then max_by(.metadata.scanFinishedOn // "") else last end'
+check() { # DESCRIPTION COMMAND...: succeeds if COMMAND does
+  local what=$1; shift
+  if "$@" >/dev/null 2>"$tmp/err"; then echo "  ok    $what"; else fail "$what"; return 1; fi
+}
+
+# Get every attestation of TYPE on DIGEST that verifies, in one cosign call,
+# and leave their predicates in $tmp/predicates (one JSON document per line).
+attestations() { # TYPE DIGEST
+  cosign verify-attestation "${trust[@]}" --type "$1" "$repo_path@$2" > "$tmp/envelopes" \
+    && jq -c '.payload | @base64d | fromjson | .predicate' "$tmp/envelopes" > "$tmp/predicates"
+}
+# The one to use, in $tmp/predicate. An image can carry several of one type: a
+# rebuild that reproduces the same digest is scanned and attested again. Take
+# the vulnerability report with the latest scan time, and the last of any other
+# type. FIELD must be in it, or it is not the document it should be.
+attested() { # TYPE DIGEST FIELD
+  attestations "$1" "$2" || return 1
+  jq -s -c --arg type "$1" 'if $type == "vuln" then max_by(.metadata.scanFinishedOn // "") else last end' \
+    "$tmp/predicates" > "$tmp/predicate" || return 1
+  jq -e "$3" "$tmp/predicate" >/dev/null || { echo "the document has no $3" >&2; return 1; }
+}
+provenance() { # every SLSA provenance that verifies names this repository, ref and a hosted runner
+  attestations slsaprovenance1 "$index" || return 1
+  jq -s -e --arg repo "https://github.com/$gh_repo" --arg ref "$workflow_ref" 'length > 0 and all(.[];
+      .buildDefinition.externalParameters.workflow.repository == $repo
+      and .buildDefinition.externalParameters.workflow.ref == $ref
+      and .buildDefinition.internalParameters.github.runner_environment == "github-hosted")' "$tmp/predicates" >/dev/null \
+    || { echo "it names another repository, ref or runner" >&2; return 1; }
+}
+save() { # NAME FILTER: write the verified document to OUTDIR; FILTER makes the note about it
+  [[ -n "$outdir" ]] || return 0
+  cp "$tmp/predicate" "$outdir/$1"
+  echo "        wrote $1 ($(jq -r "$2" "$tmp/predicate"))"
 }
 
 echo "index"
-check "cosign signature" cosign verify "${trust[@]}" "$repo_path@$index"
-provenance_ok() { # the newest verified SLSA provenance names this repo, ref and a hosted runner
-  cosign verify-attestation "${trust[@]}" --type slsaprovenance1 "$repo_path@$index" 2>/dev/null \
-    | jq -s -e --arg repo "https://github.com/$gh_repo" --arg ref "$workflow_ref" '
-        map(.payload | @base64d | fromjson | .predicate) | length > 0 and all(.[];
-          .buildDefinition.externalParameters.workflow.repository == $repo
-          and .buildDefinition.externalParameters.workflow.ref == $ref
-          and .buildDefinition.internalParameters.github.runner_environment == "github-hosted")'
-}
+check "cosign signature" cosign verify "${trust[@]}" "$repo_path@$index" || :
 if [[ -n "${COSIGN_KEY:-}" ]]; then
   echo "  skip  build provenance (key mode)"
 else
-  check "GitHub build provenance (repository, ref, hosted runner)" provenance_ok
+  check "GitHub build provenance (repository, ref, hosted runner)" provenance || :
 fi
 
-[[ -n "$outdir" ]] && mkdir -p "$outdir"
-for entry in "${platforms[@]}"; do
-  platform=${entry% *}; digest=${entry#* }
-  echo "$platform $digest"
+[[ -z "$outdir" ]] || mkdir -p "$outdir"
+while read -r platform digest <&3; do
+  # Both are used in commands and file names below.
+  [[ "$platform $digest" =~ ^[a-z0-9]+/[a-z0-9]+\ sha256:[0-9a-f]{64}$ ]] || die "unexpected entry in the index: $platform $digest"
   arch=${platform#*/}
-  check "cosign signature" cosign verify "${trust[@]}" "$repo_path@$digest"
-  check "SBOM attestation (SPDX)" cosign verify-attestation "${trust[@]}" --type spdxjson "$repo_path@$digest"
-  if (( ok )) && [[ -n "$outdir" ]]; then
-    if predicate spdxjson "$digest" > "$outdir/sbom-$arch.spdx.json" && jq -e '.spdxVersion' "$outdir/sbom-$arch.spdx.json" >/dev/null; then
-      echo "        wrote sbom-$arch.spdx.json ($(jq '.packages | length' "$outdir/sbom-$arch.spdx.json") packages)"
-    else
-      rm -f "$outdir/sbom-$arch.spdx.json"; echo "  FAIL  extract SBOM"; failures=$((failures + 1))
-    fi
+  echo "$platform $digest"
+  # Nothing from an earlier run may pass for this image's.
+  [[ -z "$outdir" ]] || rm -f "$outdir/sbom-$arch.spdx.json" "$outdir/vuln-$arch.json" "$outdir/scans-$arch.txt" "$outdir/vex-$arch.openvex.json"
+  check "cosign signature" cosign verify "${trust[@]}" "$repo_path@$digest" || :
+  if check "SBOM attestation (SPDX)" attested spdxjson "$digest" .spdxVersion; then
+    save "sbom-$arch.spdx.json" '"\(.packages | length) packages"'
   fi
-  check "vulnerability attestation" cosign verify-attestation "${trust[@]}" --type vuln "$repo_path@$digest"
-  if (( ok )) && [[ -n "$outdir" ]]; then
-    if predicate vuln "$digest" > "$outdir/vuln-$arch.json" && jq -e '.scanner' "$outdir/vuln-$arch.json" >/dev/null; then
-      echo "        wrote vuln-$arch.json (scanned $(jq -r '.metadata.scanFinishedOn // "?"' "$outdir/vuln-$arch.json"))"
-    else
-      rm -f "$outdir/vuln-$arch.json"; echo "  FAIL  extract vulnerability report"; failures=$((failures + 1))
-    fi
+  if check "vulnerability attestation" attested vuln "$digest" .scanner; then
+    save "vuln-$arch.json" '"scanned \(.metadata.scanFinishedOn // "?")"'
+    [[ -z "$outdir" ]] || jq -r '.metadata.scanFinishedOn // empty' "$tmp/predicates" | sort > "$outdir/scans-$arch.txt"
   fi
-  if cosign verify-attestation "${trust[@]}" --type openvex "$repo_path@$digest" >/dev/null 2>&1; then
+  if attested openvex "$digest" .statements 2>/dev/null; then
     echo "  ok    VEX attestation (OpenVEX)"
-    if [[ -n "$outdir" ]]; then
-      if predicate openvex "$digest" > "$outdir/vex-$arch.openvex.json" && jq -e '.statements' "$outdir/vex-$arch.openvex.json" >/dev/null; then
-        echo "        wrote vex-$arch.openvex.json ($(jq '.statements | length' "$outdir/vex-$arch.openvex.json") statements)"
-      else
-        rm -f "$outdir/vex-$arch.openvex.json"; echo "  warn  could not extract the VEX"
-      fi
-    fi
+    save "vex-$arch.openvex.json" '"\(.statements | length) statements"'
   else
     echo "  warn  no verifiable VEX attestation (not used)"
   fi
-done
+done 3<<<"$platforms"
 
 if (( failures )); then echo "verify-image.sh: $failures check(s) failed"; exit 1; fi
 echo "verify-image.sh: all checks passed"
