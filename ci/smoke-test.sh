@@ -60,6 +60,15 @@ PY
   return 1
 }
 
+# A crash soon after that is one too, so it has to run for at least 5 seconds.
+stays_up() { # CONTAINER WHEN-IT-WAS-STARTED
+  while [[ "$(docker inspect "$1" --format '{{.State.Status}}')" == running ]]; do
+    (( SECONDS <= $2 + 5 )) || return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 # --- image metadata -----------------------------------------------------------
 user=$(docker image inspect "$image" --format '{{.Config.User}}')
 if [[ "$user" == "65532:65532" ]]; then pass "image user is 65532:65532"; else fail "image user is '$user'"; fi
@@ -78,6 +87,7 @@ ver=$(docker run --rm --entrypoint /usr/bin/arti "$image" --version 2>/dev/null 
 if [[ -n "$label" && "$ver" == "$label" ]]; then pass "arti $ver matches the image label"; else fail "arti '$ver' does not match label '$label'"; fi
 
 # --- hardened start -----------------------------------------------------------
+started=$SECONDS
 if ! docker run -d --name "$main" "${hardened[@]}" -v "$vol:/var/lib/arti" -p 127.0.0.1::9050 "$image" >/dev/null; then
   fail "container did not start"
   exit 1
@@ -138,14 +148,16 @@ else
 fi
 
 # --- shutdown and restart -----------------------------------------------------
+if stays_up "$main" "$started"; then pass "keeps running"; else fail "stopped by itself"; docker logs --tail 30 "$main" || true; fi
 t0=$(date +%s%N)
 docker stop -t 10 "$main" >/dev/null
 ms=$(( ($(date +%s%N) - t0) / 1000000 ))
 code=$(docker inspect "$main" --format '{{.State.ExitCode}}')
 if [[ "$code" == 0 && "$ms" -lt 5000 ]]; then pass "clean stop in ${ms} ms (exit 0)"; else fail "stop took ${ms} ms, exit $code"; fi
 
+started=$SECONDS
 docker start "$main" >/dev/null
-if wait_socks "$main"; then
+if wait_socks "$main" && stays_up "$main" "$started"; then
   pass "restarts on the existing data volume"
 else
   fail "restart on the existing data volume"; docker logs --tail 20 "$main" || true
