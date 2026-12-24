@@ -26,6 +26,11 @@ on:
 
 permissions: {}
 
+# Named, because only then a failure in the middle of a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -64,70 +69,17 @@ jobs:
       # No token in this step: it runs a container and handles data from
       # external services. bump-versions.sh validates every value it writes.
       - name: Check versions
-        id: check
         env:
           DISCOVER: "1"
-        run: |
-          scripts/bump-versions.sh --apply | tee report.txt
-          if git diff --quiet -- Dockerfile; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          arti=$(sed -n 's/^ARG ARTI_VERSION=//p' Dockerfile)
-          lyre=$(sed -n 's/^ARG LYREBIRD_VERSION=//p' Dockerfile)
-          # The branch is named after the resulting Dockerfile, so the same
-          # bump is proposed once and a different one gets its own branch.
-          id=$(sha256sum Dockerfile | cut -c1-10)
-          {
-            echo "changed=true"
-            echo "branch=bump/arti-$arti-lyrebird-$lyre-$id"
-            echo "title=build: Arti $arti, lyrebird $lyre, dependency pins ($id)"
-          } >> "$GITHUB_OUTPUT"
-          git diff -- Dockerfile
+        run: scripts/bump-versions.sh --apply | tee report.txt
 
-      - name: Commit, open a pull request and start the build
-        if: steps.check.outputs.changed == 'true'
+      - name: Commit, start the build and open a pull request
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          BRANCH: ${{ steps.check.outputs.branch }}
-          TITLE: ${{ steps.check.outputs.title }}
           BASE_SHA: ${{ github.sha }}
           SERVER: ${{ github.server_url }}
-        run: |
-          if gh api "repos/$GH_REPO/git/ref/heads/$BRANCH" >/dev/null 2>&1; then
-            echo "Branch $BRANCH already exists; nothing to do."
-            exit 0
-          fi
-          gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$BASE_SHA" >/dev/null
-          blob=$(gh api "repos/$GH_REPO/contents/Dockerfile?ref=$BASE_SHA" --jq .sha)
-          gh api -X PUT "repos/$GH_REPO/contents/Dockerfile" -f branch="$BRANCH" -f sha="$blob" \
-            -f message="$TITLE" -f content="$(base64 -w0 Dockerfile)" >/dev/null
-          {
-            echo "Automated version bump from \`scripts/bump-versions.sh --apply\`."
-            echo
-            echo '```'
-            cat report.txt
-            echo '```'
-            echo
-            echo "Before merging:"
-            echo "- Read the [Arti changelog](https://gitlab.torproject.org/tpo/core/arti/-/blob/main/CHANGELOG.md) for TROVE entries (security fixes) and breaking changes."
-            echo "- If lyrebird changed, check whether its \`go.mod\` already includes the \`LYREBIRD_DEP_BUMPS\` versions and drop entries that are no longer needed."
-            echo "- If \`LYREBIRD_DEP_BUMPS\` changed, the build runs lyrebird's own tests and govulncheck against the new versions; a red build means the bump isn't safe to take as is."
-            echo "- The build workflow runs on this branch (started by the bump workflow); its checks show on this PR."
-          } > body.md
-          if gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file body.md; then
-            :
-          else
-            echo "::warning::Could not open a pull request (Actions may not be allowed to create pull requests); opening an issue instead."
-            {
-              cat body.md
-              echo
-              echo "Create the pull request: $SERVER/$GH_REPO/compare/main...$BRANCH?expand=1"
-            } > issue.md
-            gh issue create --title "$TITLE (pull request needed)" --body-file issue.md
-          fi
-          gh workflow run build.yml --ref "$BRANCH"
+        run: ci/propose-bump.sh report.txt
 
       # Tool pins (scanners, linters, BuildKit) are digest-pinned by hand, so
       # the script only reports them. Keep one issue open while any is behind.
@@ -145,8 +97,12 @@ jobs:
           \`\`\`
 
           Each pin is a version and an image digest (in \`ci/scan.sh\` or the workflows); update both, then close this issue."
-          else
+          elif ! grep -q 'lookup failed' report.txt; then
             ci/alert.sh close "$title" "Resolved: every tool pin is current."
+          fi
+          if grep 'lookup failed' report.txt; then
+            echo "::error::Not every tool pin could be looked up."
+            exit 1
           fi
 
       # A check that can't run is as bad as a stale pin, and nobody watches a
@@ -160,4 +116,12 @@ jobs:
         run: >-
           ci/alert.sh open "Version-bump check is failing"
           "The weekly version check failed: $RUN_URL. Until it passes, new Arti and lyrebird
-          releases and needed dependency bumps are not being proposed."
+          releases and needed dependency bumps may not be proposed."
+
+      - name: Close the report of a failed check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          ci/alert.sh close "Version-bump check is failing" "Resolved: $RUN_URL passed."

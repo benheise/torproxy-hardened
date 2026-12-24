@@ -14,7 +14,8 @@
 #
 # Everything fetched here comes from external services and ends up in the
 # Dockerfile (and, in CI, in a branch name and a commit), so each value must
-# match a strict pattern or the script stops.
+# match a strict pattern or the script stops. Only a tool pin that can't be
+# looked up is no reason to stop: the report marks it "lookup failed".
 #
 # Arti comes from crates.io and is built with --locked, so its whole
 # dependency tree is pinned by the release's Cargo.lock. Lyrebird tags are not
@@ -41,22 +42,35 @@ valid() { # NAME VALUE REGEX: stop on anything unexpected from a remote service
 semver='[0-9]+\.[0-9]+\.[0-9]+'
 gomod='[a-z0-9][a-z0-9._/-]*'
 goproxy_latest() { fetch "https://proxy.golang.org/$1/@latest" | jq -r .Version; }
+# The highest stable version, not the one published last: that can be a fix for
+# an older series, or a release candidate. The pinned version must be in the
+# list, or it is not the list it should be.
+highest() { # ARG-NAME ALL-VERSIONS USABLE-VERSIONS (one per line)
+  local pinned
+  pinned=$(current "$1")
+  [[ $'\n'"$2"$'\n' == *$'\n'"$pinned"$'\n'* ]] \
+    || { echo "bump-versions.sh: the list of releases for $1 lacks the pinned $pinned; not using it" >&2; exit 1; }
+  grep -xE "$semver" <<<"$3" | sort -V | tail -n 1
+}
 
-# Arti: newest non-yanked release on crates.io.
-arti_latest=$(fetch https://index.crates.io/ar/ti/arti \
-  | jq -rs '[.[] | select(.yanked | not)] | last | .vers')
-arti_msrv=$(fetch https://index.crates.io/ar/ti/arti \
-  | jq -rs --arg v "$arti_latest" '.[] | select(.vers == $v) | .rust_version // "unknown"')
+# Arti: the releases on crates.io that have not been yanked.
+arti_index=$(fetch https://index.crates.io/ar/ti/arti)
+arti_all=$(jq -r .vers <<<"$arti_index")
+arti_usable=$(jq -r 'select(.yanked | not) | .vers' <<<"$arti_index")
+arti_latest=$(highest ARTI_VERSION "$arti_all" "$arti_usable")
+valid ARTI_VERSION "$arti_latest" "$semver"
+arti_msrv=$(jq -r --arg v "$arti_latest" 'select(.vers == $v) | .rust_version // "unknown"' <<<"$arti_index")
+valid arti-msrv "$arti_msrv" '([0-9.]+|unknown)'
 
-# Lyrebird: newest tag, its commit, and the matching Go pseudo-version.
-tag_json=$(fetch "https://gitlab.torproject.org/api/v4/projects/${lyre_project}/repository/tags?per_page=1")
-lyre_tag=$(jq -r '.[0].name' <<<"$tag_json")
-lyre_commit=$(jq -r '.[0].commit.id' <<<"$tag_json")
-lyre_latest=${lyre_tag#lyrebird-}
+# Lyrebird: the tag, its commit, and the matching Go pseudo-version. Tags were
+# called lyrebird-<version> up to 0.8.1.
+tag_json=$(fetch "https://gitlab.torproject.org/api/v4/projects/${lyre_project}/repository/tags?per_page=100")
+lyre_all=$(jq -r '.[].name | ltrimstr("lyrebird-")' <<<"$tag_json")
+lyre_latest=$(highest LYREBIRD_VERSION "$lyre_all" "$lyre_all")
+valid LYREBIRD_VERSION "$lyre_latest" "$semver"
+lyre_commit=$(jq -r --arg v "$lyre_latest" 'first(.[] | select((.name | ltrimstr("lyrebird-")) == $v)) | .commit.id' <<<"$tag_json")
 valid lyrebird-commit "$lyre_commit" '[0-9a-f]{40}'
 lyre_pseudo=$(fetch "https://proxy.golang.org/${lyre_module}/@v/${lyre_commit:0:12}.info" | jq -r .Version)
-valid ARTI_VERSION "$arti_latest" "$semver"
-valid LYREBIRD_VERSION "$lyre_latest" "$semver"
 valid LYREBIRD_MODULE_VERSION "$lyre_pseudo" "v0\\.0\\.0-[0-9]{14}-${lyre_commit:0:12}"
 
 # Lyrebird dependency bumps: raise each listed module to its latest release
@@ -105,7 +119,7 @@ printf '%-26s %-40s %s (MSRV %s)\n' ARTI_VERSION "$(current ARTI_VERSION)" "$art
 printf '%-26s %-40s %s\n' LYREBIRD_VERSION "$(current LYREBIRD_VERSION)" "$lyre_latest"
 printf '%-26s %-40s %s\n' LYREBIRD_MODULE_VERSION "$(current LYREBIRD_MODULE_VERSION)" "$lyre_pseudo"
 printf '%-26s %s\n%-26s %s\n' "LYREBIRD_DEP_BUMPS now" "$(current LYREBIRD_DEP_BUMPS)" "LYREBIRD_DEP_BUMPS latest" "$dep_bumps_new"
-echo "lyrebird tag ${lyre_tag} -> commit ${lyre_commit}"
+echo "lyrebird ${lyre_latest} -> commit ${lyre_commit}"
 
 # Tool pins (report only): scanners and linters in ci/scan.sh and the
 # workflow, build helpers in the Dockerfile. cosign isn't listed: the
@@ -113,8 +127,12 @@ echo "lyrebird tag ${lyre_tag} -> commit ${lyre_commit}"
 # Dependabot keeps that action current. Image digests change with the tag,
 # so a bump means updating both the tag and the @sha256 digest.
 gh_latest() { # owner/repo -> newest vX.Y.Z tag without the v
-  git ls-remote --tags "https://github.com/$1" 2>/dev/null \
-    | sed -n 's#.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' | sort -V | tail -1
+  local tags=""
+  for _ in 1 2 3; do
+    if tags=$(git ls-remote --tags "https://github.com/$1" 2>/dev/null); then break; fi
+    sleep "${RETRY_DELAY:-3}"
+  done
+  sed -n 's#.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' <<<"$tags" | sort -V | tail -n 1
 }
 # First match only. sed -n 1p (not head -1) reads all of its input, so the
 # first sed never gets SIGPIPE, which pipefail would turn into a failure.
@@ -127,15 +145,19 @@ tools=(
   "hadolint|$(pin "$workflow" 's/.*hadolint:v\([0-9.]*\)@.*/\1/p')|$(gh_latest hadolint/hadolint)"
   "actionlint|$(pin "$workflow" 's/.*ACTIONLINT_VERSION: v\([0-9.]*\).*/\1/p')|$(gh_latest rhysd/actionlint)"
   "buildkit|$(pin "$workflow" 's/.*BUILDKIT_IMAGE: .*buildkit:v\([0-9.]*\)@.*/\1/p')|$(gh_latest moby/buildkit)"
+  "distribution|$(pin "$workflow" 's/.*REGISTRY_IMAGE: .*distribution:\([0-9.]*\)@.*/\1/p')|$(gh_latest distribution/distribution)"
   "zizmor|$(pin "$workflow" 's/.*ZIZMOR_VERSION: \([0-9.]*\).*/\1/p')|$(fetch https://pypi.org/pypi/zizmor/json | jq -r .info.version)"
   "govulncheck|$(current GOVULNCHECK_VERSION | tr -d v)|$(fetch https://proxy.golang.org/golang.org/x/vuln/@latest | jq -r .Version | tr -d v)"
-  "cargo-auditable|$(current CARGO_AUDITABLE_VERSION)|$(fetch https://index.crates.io/ca/rg/cargo-auditable | jq -rs '[.[] | select(.yanked | not)] | last | .vers')"
 )
 echo
 printf '%-26s %-40s %s\n' tool pinned latest
 for t in "${tools[@]}"; do
   IFS='|' read -r name have want <<<"$t"
-  mark=""; [[ -n "$want" && "$have" != "$want" ]] && mark="  <- update available"
+  [[ "$have" =~ ^$semver$ ]] || have=""
+  [[ "$want" =~ ^$semver$ ]] || want=""
+  if [[ -z "$have" || -z "$want" ]]; then mark="  <- lookup failed"
+  elif [[ "$have" != "$want" ]]; then mark="  <- update available"
+  else mark=""; fi
   printf '%-26s %-40s %s%s\n' "$name" "${have:-?}" "${want:-?}" "$mark"
 done
 
