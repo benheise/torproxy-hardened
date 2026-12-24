@@ -80,7 +80,7 @@ done
 trap '[ "$BASHPID" != "$$" ] || printf "\nSTOPPED: unexpected error at line %s of install.sh (command: %s)\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 TMP=""
 SWITCHING=0   # 1 while the old proxy is down and the new one has not worked yet
-UPDATING=0    # 1 while the updater is at work for this run
+UNFINISHED=0  # 1 when an unfinished update would be one that was cut short, not one that another run is at
 # Every way out of this script ends here: the end, "die", a failed command,
 # Ctrl-C, a closed SSH session. A switch that was not completed is undone.
 finish() { # [EXIT-CODE]
@@ -89,7 +89,7 @@ finish() { # [EXIT-CODE]
   trap - ERR EXIT
   set +e
   if [ "$SWITCHING" = 1 ]; then undo; fi
-  if [ "$UPDATING" = 1 ] && [ -s "$PENDING" ]; then warn "the update is not finished, and the proxy may be down. To finish it: sudo torproxy-update.sh"; fi
+  if [ "$UNFINISHED" = 1 ] && [ -s "$PENDING" ]; then warn "an update is not finished, and the proxy may be down. To finish it: sudo torproxy-update.sh"; fi
   [ -z "$TMP" ] || rm -rf "$TMP"
   exit "$rc"
 }
@@ -134,7 +134,10 @@ conf_set() { # KEY VALUE: replace the line, or its commented example, or append
     END { if (!at) at = c
       for (i = 1; i <= NR; i++) print (i == at ? k "=" v : line[i])
       if (!at) print k "=" v }' "$CONF" >"$TMP/conf"
-  cat "$TMP/conf" >"$CONF"
+  # In one step: a run of the updater may start meanwhile, and without a line it takes the default.
+  local to
+  to=$(readlink -f "$CONF")
+  cp -p "$to" "$to.tmp" && cat "$TMP/conf" >"$to.tmp" && mv "$to.tmp" "$to"
 }
 
 # ------------------------------------------------------------------- arguments
@@ -216,6 +219,7 @@ lock() { # CONTAINER: the updater's own lock, against a run of it or of this scr
 }
 # What such a run is replacing would look like the remains of one that was cut short.
 lock "$NAME"
+[ ! -s "$PENDING" ] || UNFINISHED=1
 # Compose makes the new container as <id>_$NAME, removes the old one and renames
 # the new one. Cut short in between, it never does the rest by itself.
 for half in $(docker ps -aq --filter "name=^[0-9a-f]{12}_$NAME\$"); do
@@ -323,9 +327,17 @@ elif [ -n "$old_json" ]; then
 else
   # A stack without its container: the one in the settings, else one in the folder.
   f=$(conf_get COMPOSE_FILE) p=$(conf_get COMPOSE_PROJECT)
-  [ -f "$f" ] || f=$FILE p=$PROJECT
-  [ ! -e "$f" ] ||
-    die "there is a stack in $f, but no container called $NAME. Start it (docker compose -p ${p:-torproxy} -f $f up -d --force-recreate </dev/null), with \"container_name: $NAME\" in its service, then run this again. For a new stack instead, move that file away."
+  p="-p ${p:-torproxy} "
+  [ -f "$f" ] || f=$FILE p=""   # Compose finds the project's name itself: in the .env beside the file, or it is the folder's
+  if [ -e "$f" ]; then
+    # The container may be there under another name. Compose leaves it like that, unless it is told to make it again.
+    again=$(docker ps -a --no-trunc --filter "label=com.docker.compose.project.config_files=$f" \
+      --format '{{.Image}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.service"}}' | sed -n "s|^${IMAGE}[:@][^ ]* ||p" | head -1)
+    [ -z "$again" ] || p="-p ${again% *} "
+    # A network that the old manager removed with its stack has to be there first (see below).
+    net=$(docker network inspect torproxy >/dev/null 2>&1 || sed -n 's/^    # If it is gone: sudo //p' "$f")
+    die "there is a stack in $f, but no container called $NAME. Make sure that its service has \"container_name: $NAME\" and start it (${net:+$net && }docker compose $p-f $f up -d${again:+ --force-recreate ${again#* }} </dev/null), then run this again. For a new stack instead, move that file away."
+  fi
   ok "none; a new stack will be installed in $DIR"
 fi
 if [ "$PLAN" = keep ]; then
@@ -416,6 +428,7 @@ fi
 # ------------------------------------------------------------ new or moved stack
 if [ "$PLAN" != keep ]; then
   step "Verifying the newest image ($IMAGE:$TAG)"
+  lock torproxy
   # The updater's own checks: signatures, variant, and not older than what runs.
   old_digest=""
   if [ -n "$OLD_IMAGE" ]; then
@@ -431,9 +444,8 @@ if [ "$PLAN" != keep ]; then
   ok "$digest: signature, attestations and provenance verified"
 
   step "Starting it from $FILE"
-  lock torproxy
   [ "$(docker container inspect -f '{{.Id}}' torproxy 2>/dev/null)" = "$OLD_ID" ] ||
-    die "the container torproxy has changed since this run started. It was left alone. Run this again."
+    die "the container torproxy is not what this run found at its start. It was left alone. Run this again."
   owner=$DIR
   [ -d "$DIR" ] || { owner=$(dirname "$DIR"); install -d -m 0755 "$DIR"; }
   new=$TMP/compose.yaml
@@ -464,11 +476,12 @@ if [ "$PLAN" != keep ]; then
     if [ "$PLAN" = move ] && would=$(docker compose -p "$PROJECT" --project-directory "$DIR" -f "$TMP/own.yaml" --dry-run up -d 2>&1 </dev/null) && ! grep -qi network <<<"$would"; then
       new=$TMP/own.yaml
     else
-      sed -i '/^networks:/,$ s|^    name: torproxy$|&\n    external: true|' "$new"
-      # The old manager removes it with the old stack.
+      # The old manager removes it with the old stack. Then it has to be made again.
       NETWORK=$(docker network inspect torproxy | jq -r '.[0] | ["docker network create -d \(.Driver)", (.Options // {} | to_entries[] | "-o \(.key)=\(.value)"),
         (.IPAM.Config // [] | .[] | "--subnet \(.Subnet)", (.Gateway // empty | "--gateway \(.)"), (.IPRange // empty | "--ip-range \(.)")),
         (if .EnableIPv6 then "--ipv6" else empty end), (if .Internal then "--internal" else empty end), (if .Attachable then "--attachable" else empty end), .Name] | join(" ")')
+      printf '    # If it is gone: sudo %s\n    external: true\n' "$NETWORK" >"$TMP/external"
+      sed -i -e '/^networks:/,$ {' -e "/^    name: torproxy\$/r $TMP/external" -e '}' "$new"
     fi
   fi
   # The file gets its name only when the switch begins: a run that ends earlier leaves none.
@@ -567,11 +580,14 @@ indent() { # reads to the end, even when there is no terminal left to write to
   while IFS= read -r l || [ -n "$l" ]; do printf '    %s\n' "$l" || true; done 2>/dev/null
 }
 first_run() {
-  UPDATING=1
+  UNFINISHED=1
   "$UPDATER" 2>&1 | indent ||
     die "the updater did not finish; its message is above. The timer was not changed. After fixing it, run this again."
-  UPDATING=0
+  UNFINISHED=0
 }
+# The proxy may be down until an update that was cut short is finished. So that
+# comes first, without a question, and "notify" keeps it from starting the next one.
+if [ "$UNFINISHED" = 1 ] && [ -s "$PENDING" ]; then MODE=notify first_run; fi
 # An image that is due replaces the running container: ask first. (Each check
 # verifies every signature again, so skip it when there is nothing to ask.)
 if [ "$PLAN" != keep ] || [ "$YES" = 1 ] || [ "$(conf_get MODE)" = notify ]; then
