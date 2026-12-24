@@ -27,12 +27,14 @@
 # to the host's published address instead is treated like a LAN client: join
 # it to the torproxy network, or add its subnet to ALLOW.
 #
-# Failing closed: the settings are validated first and the chains swapped in
-# atomically (iptables-restore), so a typo can't leave a half-built chain
-# without its final DROP. If a setting is missing or invalid, or iptables
-# refuses the rules, the script installs a chain that drops everything and exits
-# 1: the LAN loses access, the host's own 127.0.0.1 clients keep it, and the
-# failure is visible. Exit 3 means that not even that could be installed.
+# Failing closed: the settings are validated first and all rules replaced in one
+# step (iptables-restore), so a typo can't leave a half-built chain without its
+# final DROP. If a setting is missing or invalid, or iptables refuses the rules,
+# the script installs a chain that drops everything and exits 1: the LAN loses
+# access, the host's own 127.0.0.1 clients keep it, and the failure is visible.
+# Exit 3 means that not even that could be installed. The exception is an IFACE
+# that does not exist: it may come up later, so it only gets a warning, and
+# `check` fails.
 #
 # IPv4 only, by design: publish the port on explicit IPv4 addresses
 # ("127.0.0.1:9050:9050" and "<lan-ip>:9050:9050"). A bare "9050:9050" also
@@ -61,6 +63,7 @@ ALLOW=${ALLOW:-}
 PORT=${PORT:-9050}
 IFACE=${IFACE:-}
 BRIDGE=${BRIDGE:-} bad_bridge=""
+ports=$PORT
 CHAIN=TORPROXY-LAN
 EGRESS=TORPROXY-EGRESS
 TO_HOST=TORPROXY-TO-HOST
@@ -70,38 +73,33 @@ cmd=${1:-apply}
 ipt() { iptables -w "$@"; }
 say() { echo "torproxy-lan-firewall: $*"; }
 
-# One rule per hook. Forwarded: DNATed connections by their original
-# destination port (after DNAT the packet's port is the container's, and
-# --ctstate DNAT leaves container-to-container traffic alone). Local: new
-# connections to the port from anything but loopback.
-hook_forward() {
-  if [ -n "$IFACE" ]; then
-    ipt "$@" DOCKER-USER -i "$IFACE" -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$PORT" --ctdir ORIGINAL -j "$CHAIN"
-  else
-    ipt "$@" DOCKER-USER -p tcp -m conntrack --ctstate DNAT --ctorigdstport "$PORT" --ctdir ORIGINAL -j "$CHAIN"
-  fi
-}
-hook_local() { ipt "$@" INPUT ! -i lo -p tcp --dport "$PORT" -m conntrack --ctstate NEW -j "$CHAIN"; }
+# The rules that send connections to our chains, as iptables prints them.
+# Forwarded: DNATed connections by their original destination port (after DNAT
+# the packet's port is the container's, and --ctstate DNAT leaves
+# container-to-container traffic alone). Local: new connections to the port from
+# anything but loopback.
+forwarded() { echo "DOCKER-USER ${IFACE:+-i $IFACE }-p tcp -m conntrack --ctstate DNAT --ctorigdstport $1 --ctdir ORIGINAL -j $CHAIN"; }
+local_to() { echo "INPUT ! -i lo -p tcp -m tcp --dport $1 -m conntrack --ctstate NEW -j $CHAIN"; }
 # "! -o BRIDGE": traffic between containers on the same network also passes
 # DOCKER-USER (br_netfilter) and must stay allowed, or nothing on the torproxy
 # network could reach the proxy.
-hook_egress_forward() { ipt "$@" DOCKER-USER -i "$BRIDGE" ! -o "$BRIDGE" -m conntrack --ctstate NEW -j "$EGRESS"; }
-hook_egress_local() { ipt "$@" INPUT -i "$BRIDGE" -m conntrack --ctstate NEW -j "$TO_HOST"; }
+egress_forwarded() { echo "DOCKER-USER -i $BRIDGE ! -o $BRIDGE -m conntrack --ctstate NEW -j $EGRESS"; }
+egress_local() { echo "INPUT -i $BRIDGE -m conntrack --ctstate NEW -j $TO_HOST"; }
+# shellcheck disable=SC2046  # a rule is a list of words
+is_there() { ipt -C $("$@") 2>/dev/null; } # RULE-FUNCTION [ARGUMENT]
 
-# Put the current hook first, then delete every later rule in the chain that
-# jumps to the same target (older versions hooked one interface only). The
-# new rule is in place before an old one goes, so there is no open window. The
-# one that stays is "the first of ours", not "rule 1": another program can
-# insert a rule of its own at the same moment.
-rehook() { # BUILTIN-CHAIN TARGET INSERT-FUNCTION
-  "$3" -I || return 1
-  ipt -L "$1" --line-numbers -n | awk -v t="$2" '$2 == t && seen++ { print $1 }' | sort -rn |
-    while read -r n; do ipt -D "$1" "$n"; done
-  "$3" -C
+# The rules of that kind which are there now, whatever version of this script or
+# settings they come from.
+jumps_to() { # TARGET
+  for c in DOCKER-USER INPUT; do ipt -S "$c" 2>/dev/null | sed -n "s/^-A \(.* -j $1\)\$/\1/p"; done
 }
-unhook() { # BUILTIN-CHAIN TARGET
-  ipt -L "$1" --line-numbers -n 2>/dev/null | awk -v t="$2" '$2 == t { print $1 }' | sort -rn |
-    while read -r n; do ipt -D "$1" "$n"; done
+egress_jumps() {
+  jumps_to "$EGRESS"
+  jumps_to "$TO_HOST"
+  # Before the TORPROXY-TO-HOST chain, INPUT had a plain DROP for the same bridge.
+  for b in $({ echo "$BRIDGE"; jumps_to "$EGRESS" | sed -n 's/^DOCKER-USER -i \([^ ]*\) .*/\1/p'; } | sort -u); do
+    ipt -S INPUT | grep -xF -- "-A INPUT -i $b -m conntrack --ctstate NEW -j DROP" | sed 's/^-A //'
+  done
 }
 
 # Each of these prints what is wrong. Leading zeros are refused because iptables
@@ -130,63 +128,58 @@ valid_settings() {
   bad=0
   valid_allow || bad=1
   valid_port "$PORT" || {
-    bad=1 first=$(printf '%s\n' "$PORT" | sed -n 's/^[^0-9]*\([0-9][0-9]*\).*/\1/p')
-    valid_port "${first:-0}" || first=9050
-    say "PORT '$PORT' is not one port number; only port $first is closed" >&2
-    PORT=$first
+    say "PORT '$PORT' is not one port number" >&2
+    # The default, those that the rules protect now, and every number in it that
+    # is not part of an address (192.168.1.53:9050 must not close port 53).
+    bad=1 ports=$({
+      echo 9050
+      jumps_to "$CHAIN" | sed -n 's/.* --\(ctorigdstport\|dport\) \([0-9]*\) .*/\2/p'
+      printf '%s\n' "$PORT" | sed 's/[0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}//g' | tr -cs '0-9' '\n' | sed 's/^0*//'
+    } | while read -r p; do ! valid_port "${p:-0}" || echo "$p"; done | sort -nu)
   }
   valid_name "$IFACE" || { bad=1; say "IFACE '$IFACE' is not one interface name" >&2; IFACE=""; }
   valid_name "$BRIDGE" || { bad=1; say "BRIDGE '$BRIDGE' is not one interface name; its rules are left as they were" >&2; BRIDGE="" bad_bridge=1; }
   return "$bad"
 }
 
-# Replace our chains in one atomic step. With --noflush, iptables-restore
-# leaves the rest of the table alone and rebuilds only the chains named here;
-# if any line is invalid, nothing changes.
+# Replace our chains and the rules that lead to them, in one step: there is no
+# moment without them, and if any line is invalid nothing changes. With --noflush
+# iptables-restore leaves the rest of the table alone. (-I puts a rule first.)
 load() { # ALLOW-LIST (may be empty: drop everything)
-  {
+  ipt -N DOCKER-USER 2>/dev/null || true   # Docker creates it too; either order works
+  table=$(
     echo "*filter"
     echo ":$CHAIN - [0:0]"
     for src in $1; do echo "-A $CHAIN -s $src -j RETURN"; done
     echo "-A $CHAIN -j DROP"
+    jumps_to "$CHAIN" | sed 's/^/-D /'
+    [ -n "$bad_bridge" ] || egress_jumps | sed 's/^/-D /'
+    for p in $ports; do echo "-I $(forwarded "$p")"; echo "-I $(local_to "$p")"; done
     if [ -n "$BRIDGE" ]; then
       echo ":$EGRESS - [0:0]"
       for net in $PRIVATE; do echo "-A $EGRESS -d $net -j DROP"; done
       echo ":$TO_HOST - [0:0]"
       echo "-A $TO_HOST -j DROP"
+      echo "-I $(egress_forwarded)"
+      echo "-I $(egress_local)"
     fi
-    echo "COMMIT"
-  } | iptables-restore -w --noflush
+    echo "COMMIT")   # (complete before iptables-restore starts, which locks the table)
+  printf '%s\n' "$table" | iptables-restore -w --noflush || return 1
+  [ -n "$BRIDGE$bad_bridge" ] || remove_chains "$EGRESS" "$TO_HOST"   # it was taken out of the settings
 }
-
-install_hooks() {
-  ipt -N DOCKER-USER 2>/dev/null || true   # Docker creates it too; either order works
-  rehook DOCKER-USER "$CHAIN" hook_forward && rehook INPUT "$CHAIN" hook_local || return 1
-  if [ -n "$BRIDGE" ]; then
-    rehook DOCKER-USER "$EGRESS" hook_egress_forward && rehook INPUT "$TO_HOST" hook_egress_local || return 1
-    # Versions before the TORPROXY-TO-HOST chain had this rule instead.
-    while ipt -D INPUT -i "$BRIDGE" -m conntrack --ctstate NEW -j DROP 2>/dev/null; do :; done
-  elif [ -z "$bad_bridge" ]; then
-    remove_egress   # it was taken out of the settings
-  fi
-}
-remove_chain() { ipt -F "$1" 2>/dev/null && ipt -X "$1" || true; }
-remove_egress() {
-  unhook DOCKER-USER "$EGRESS"
-  unhook INPUT "$TO_HOST"
-  remove_chain "$EGRESS"
-  remove_chain "$TO_HOST"
-}
+remove_chains() { for c in "$@"; do ipt -F "$c" 2>/dev/null && ipt -X "$c" || true; done; }
 
 set -f   # the settings are words, not file name patterns
 case $cmd in
   apply)
-    if ! { valid_settings && load "$ALLOW" && install_hooks; }; then
-      if ! { load "" && install_hooks; }; then
+    # (The second try is for a rule that another program removed meanwhile.)
+    if ! { valid_settings && { load "$ALLOW" || load "$ALLOW"; }; }; then
+      if ! { load "" || load ""; }; then
         say "NO RULES COULD BE INSTALLED: port $PORT may be open to the whole LAN" >&2
         exit 3
       fi
-      say "every LAN client is now DROPPED on port $PORT until this is fixed" >&2
+      # shellcheck disable=SC2086  # a list, one port a line
+      say "every LAN client is now DROPPED on port" $ports "until this is fixed" >&2
       exit 1
     fi
     if [ -n "$IFACE" ] && ! ip link show "$IFACE" >/dev/null 2>&1; then
@@ -199,6 +192,9 @@ case $cmd in
   check)
     rc=0
     fail() { echo "FAIL  $*" >&2; rc=1; }
+    before() { # CHAIN TARGET: the rules ahead of the first that jumps there, if one does
+      ipt -S "$1" 2>/dev/null | awk -v t="$2" '$(NF-1) == "-j" && $NF == t { printf "%s", rules; exit } { rules = rules $0 "\n" }'
+    }
     listeners=$(ss -Hltn "sport = :$PORT" 2>/dev/null | awk '{print $4}')
     # shellcheck disable=SC2086
     echo "listeners on port $PORT:" ${listeners:-none}
@@ -214,23 +210,36 @@ case $cmd in
     else
       fail "$CHAIN is missing or does not end in DROP (run without arguments to install)"
     fi
-    if hook_forward -C 2>/dev/null; then
+    if is_there forwarded "$PORT"; then
       echo "PASS  DOCKER-USER sends published port $PORT (${IFACE:-any interface}) to $CHAIN"
     else
       fail "no DOCKER-USER rule for published port $PORT (${IFACE:-any interface})"
     fi
-    if hook_local -C 2>/dev/null; then
+    if is_there local_to "$PORT"; then
       echo "PASS  INPUT sends non-loopback connections to port $PORT to $CHAIN"
     else
       fail "no INPUT rule for port $PORT"
     fi
     # A rule ahead of ours that accepts or returns, or jumps to a chain that may
     # accept, decides first: tailscaled puts its ts-forward chain at the top of
-    # FORWARD, for example. (Established connections were let in by our rule.)
-    ahead=$({
-      ipt -S FORWARD | awk '/-j DOCKER-USER$/ { printf "%s", before; exit } { before = before $0 "\n" }'
-      ipt -S DOCKER-USER 2>/dev/null | sed "/-j $CHAIN\$/,\$d"
-    } | grep '^-A' | grep -vE -- "-j (DROP|REJECT|LOG|NFLOG|MARK|CONNMARK|$EGRESS)( |\$)|--(ct)?state (RELATED|ESTABLISHED|,)+ ") || true
+    # FORWARD, for example. Harmless are those that can't let such a connection
+    # in: they drop, or are for loopback, another protocol, another port of this
+    # host, or connections that our rule let in before.
+    ahead=$({ before FORWARD DOCKER-USER; before DOCKER-USER "$CHAIN"; before INPUT "$CHAIN"; } | awk -v port="$PORT" -v ours="^($EGRESS|$TO_HOST)\$" '
+      function other_port(list,   n, i, r, p) { # none of 22 or 22,80:90 is ours
+        n = split(list, r, ","); for (i = 1; i <= n; i++) { split(r[i] ":" r[i], p, ":"); if (p[1] <= port + 0 && port + 0 <= p[2]) return 0 }
+        return 1 }
+      $1 == "-A" {
+        for (i = 3; i < NF; i++) {
+          if ($i == "-j" && ($(i+1) ~ /^(DROP|REJECT|LOG|NFLOG|MARK|CONNMARK)$/ || $(i+1) ~ ours)) next
+          if ($(i-1) == "!") continue
+          if ($i == "-i" && $(i+1) == "lo") next
+          if ($i == "-p" && $(i+1) != "tcp") next
+          if ($i ~ /^--(ct)?state$/ && $(i+1) ~ /^(RELATED|ESTABLISHED|,)+$/) next
+          if ($2 == "INPUT" && $i ~ /^--dports?$/ && other_port($(i+1))) next
+        }
+        print
+      }')
     if [ -n "$ahead" ]; then
       fail "these rules run before the allow-list and may let other clients in:"
       printf '%s\n' "$ahead" | sed 's/^/        /' >&2
@@ -239,7 +248,7 @@ case $cmd in
       fail "interface $IFACE does not exist, so the DOCKER-USER rule matches nothing"
     fi
     if [ -n "$BRIDGE" ]; then
-      if hook_egress_forward -C 2>/dev/null && hook_egress_local -C 2>/dev/null; then
+      if is_there egress_forwarded && is_there egress_local; then
         echo "PASS  new connections from $BRIDGE to private addresses and to this host are dropped"
       else
         fail "egress rules for $BRIDGE are missing"
@@ -248,17 +257,16 @@ case $cmd in
       elif [ -n "$listeners" ]; then fail "the stack is up, but there is no bridge $BRIDGE, so these rules match nothing (com.docker.network.bridge.name in the stack)"
       else echo "WARN  bridge $BRIDGE does not exist (is the stack up?)" >&2; fi
     fi
-    if ! ipt -S FORWARD | grep -q -- '-j DOCKER-USER'; then
-      echo "WARN  FORWARD does not jump to DOCKER-USER yet (Docker not started?)" >&2
-    fi
+    if ipt -S FORWARD | grep -q -- '-j DOCKER-USER$'; then :
+    elif [ -n "$listeners" ]; then fail "FORWARD does not jump to DOCKER-USER, so nothing that Docker forwards is filtered (restart docker)"
+    else echo "WARN  FORWARD does not jump to DOCKER-USER yet (Docker not started?)" >&2; fi
     exit "$rc"
     ;;
 
   remove)
-    unhook DOCKER-USER "$CHAIN"
-    unhook INPUT "$CHAIN"
-    remove_chain "$CHAIN"
-    remove_egress
+    old=$({ jumps_to "$CHAIN"; egress_jumps; } | sed 's/^/-D /')
+    printf '%s\n' "*filter" "$old" COMMIT | iptables-restore -w --noflush
+    remove_chains "$CHAIN" "$EGRESS" "$TO_HOST"
     say "rules removed"
     ;;
 
