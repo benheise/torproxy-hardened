@@ -1067,4 +1067,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ALLOW_ROLLBACK: ${{ vars.ALLOW_ROLLBACK }}
         run: ci/check-protections.sh

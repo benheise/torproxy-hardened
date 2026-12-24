@@ -17,11 +17,12 @@
 #                                  bridges). CI runs this in the protected
 #                                  `release` environment, after approval.
 #
-# No tag moves back. A tag stays where it is if it points at a build of a later
-# commit; `release` also leaves it on a later build of the same commit, and
-# then exits 3. ALLOW_ROLLBACK=1 switches this off. The order comes from the
-# commit that each index records and from this clone's history, so the clone
-# must be a full one (fetch-depth: 0).
+# `promote` and `release` never move a tag back: it stays where it is if it
+# points at a build of a later commit, or at a later build of the same commit
+# (`release` then exits 3). ALLOW_ROLLBACK=1 switches this off. The order comes
+# from the commit that each index records, from this clone's history, so the
+# clone must be a full one (fetch-depth: 0), and from the signed scan times.
+# (The sha-<commit> tag is at whatever run of that commit published last.)
 #
 # Env: IMAGE (registry/name, no tag), SHA (commit), SOURCE (repository URL),
 #      VARIANT (default | bridges; default: default),
@@ -55,9 +56,12 @@ index_json() { # DIGEST: the index, checked, because buildx prints whatever the 
     || die "the registry answered the request for $IMAGE@$1 with something else"
   cat "$tmp/index.json"
 }
-verify() { # DIGEST DIR: verify the image as a consumer would; its documents go to DIR
+declare -A documents=()   # DIGEST -> the folder with its verified documents
+verify() { # DIGEST [DIR]: verify the image as a consumer would, once
+  [[ -z "${documents[$1]:-}" ]] || return 0
+  documents[$1]=${2:-$tmp/$1}
   COSIGN_KEY=${TEST_PUBLIC_KEY:-} COSIGN_IGNORE_TLOG=${TEST_PUBLIC_KEY:+1} \
-    "$root/scripts/verify-image.sh" "$IMAGE@$1" "$2"
+    "$root/scripts/verify-image.sh" "$IMAGE@$1" "${documents[$1]}"
 }
 move() { # DIGEST TAG...: point the tags at the image, and check that they do
   local digest=$1 t got args=(); shift
@@ -70,13 +74,32 @@ move() { # DIGEST TAG...: point the tags at the image, and check that they do
   done
 }
 
-# The order of two images. These run in the script's own shell, not in "$(...)"
-# or an "if", so that every failure stops it: an order that can't be read is no
-# reason to move a tag.
-tagged() { # TAG: sets current to the digest it points at, or to nothing if there is no such tag
-  if current=$(digest_of "$IMAGE:$1" 2>"$tmp/err"); then return 0; fi
-  [[ "$(tail -n 1 "$tmp/err")" == *": not found" ]] || { cat "$tmp/err" >&2; die "could not read where $IMAGE:$1 points"; }
-  current=""
+# May a tag move? These run in the script's own shell, not in "$(...)" or an
+# "if", so that every failure stops it: an order that can't be read is no reason
+# to move a tag.
+may_move() { # TAG DIGEST: sets keep to the reason to leave the tag where it is, or to nothing
+  local current order arch changed old new
+  keep=""
+  if ! current=$(digest_of "$IMAGE:$1" 2>"$tmp/err"); then
+    [[ "$(tail -n 1 "$tmp/err")" == *": not found" ]] || { cat "$tmp/err" >&2; die "could not read where $IMAGE:$1 points"; }
+    return 0   # there is no such tag yet
+  fi
+  if [[ "$current" == "$2" || "${ALLOW_ROLLBACK:-}" == 1 ]]; then return 0; fi
+  compare_commits "$current" "$2"
+  if [[ $order == later ]]; then return 0; fi
+  # A tag is only left on an image that is ours.
+  verify "$current" >&2 || die "could not verify $current, which $IMAGE:$1 points at"
+  if [[ $order == earlier ]]; then keep="it points at a build of a later commit ($current)"; return 0; fi
+  # The same commit: no platform may get an image that was scanned earlier. An
+  # image that is in both doesn't count: the scans of either build are its scans.
+  index_json "$current" > "$tmp/current.json"
+  changed=$(index_json "$2" | jq -r --slurpfile current "$tmp/current.json" \
+    '.manifests[] | select(.digest | IN($current[0].manifests[].digest) | not) | .platform.architecture')
+  [[ -n "$changed" ]] || keep="it points at the same images ($current)"
+  for arch in $changed; do
+    old=$(scanned "$current" "$arch"); new=$(scanned "$2" "$arch")
+    (( new > old )) || keep="it points at a later build of the same commit ($current: $arch scanned $(date -u -d "@$old" +%FT%TZ), here $(date -u -d "@$new" +%FT%TZ))"
+  done
 }
 compare_commits() { # DIGEST-A DIGEST-B: sets order to same, later or earlier: B's commit against A's
   local a b commit no_order="can't put $1 and $2 in order (ALLOW_ROLLBACK=1 moves the tag without this check)"
@@ -93,11 +116,18 @@ compare_commits() { # DIGEST-A DIGEST-B: sets order to same, later or earlier: B
   else die "$no_order: neither of their commits $a and $b follows from the other"
   fi
 }
+scanned() { # DIGEST ARCH: the newest signed scan of that image (epoch)
+  jq -r '.metadata.scanFinishedOn | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601' "${documents[$1]}/vuln-$2.json"
+}
 
 signing=()
 if [[ -n "${TEST_SIGNING_KEY:-}" ]]; then
   signing=(--key "$TEST_SIGNING_KEY" --use-signing-config=false --tlog-upload=false)
   echo "publish.sh: TEST MODE, signing with $TEST_SIGNING_KEY and no transparency log" >&2
+fi
+
+if [[ "$cmd" == @(promote|release) && "${ALLOW_ROLLBACK:-}" == 1 ]]; then
+  echo "::warning::ALLOW_ROLLBACK is 1, so a tag can move back to an older image. Delete the variable when that is done."
 fi
 
 case $cmd in
@@ -155,49 +185,25 @@ case $cmd in
     [[ -n "$arti" ]] || die "ARTI_VERSION not found in the Dockerfile"
     tags=()
     for t in "${prefix}arti-$arti" "${prefix}$(date -u +%F)"; do
-      tagged "$t"
-      if [[ -n "$current" && "${ALLOW_ROLLBACK:-0}" != 1 ]]; then
-        compare_commits "$current" "$digest"
-        if [[ $order == earlier ]]; then
-          echo "::notice::not moving $IMAGE:$t back: it points at a build of a later commit ($current)"
-          continue
-        fi
-      fi
-      tags+=("$t")
+      may_move "$t" "$digest"
+      if [[ -z "$keep" ]]; then tags+=("$t"); else echo "::notice::not moving $IMAGE:$t: $keep"; fi
     done
-    # The candidate tag is there already; this checks it with the others.
-    move "$digest" "${tags[@]}" "sha-${SHA:0:12}$suffix"
-    out "tags=${tags[*]} sha-${SHA:0:12}$suffix"
+    tags+=("sha-${SHA:0:12}$suffix")   # there already; this checks it with the others
+    move "$digest" "${tags[@]}"
+    out "tags=${tags[*]}"
     ;;
 
   release)
     digest=${2:?usage: publish.sh release DIGEST}
-    verify "$digest" "$tmp/new"
-    scanned() { # NAME: the newest signed scan of an image that verify wrote to that folder (epoch)
-      jq -rs 'map(.metadata.scanFinishedOn | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) | max' "$tmp/$1"/vuln-*.json
-    }
-    superseded() {
-      # Not an error: a newer run released first (two merges close together),
-      # or this is an old run being re-run. Exit 3 so the caller can report
-      # "superseded" without raising a failure alert.
-      echo "::notice::not moving $IMAGE:$floating back to $digest: $1 (ALLOW_ROLLBACK=1 overrides)"
+    verify "$digest"
+    # Re-running an old run's release job, building an old commit again, or a
+    # release approved out of order would otherwise put an older (validly
+    # signed) image back under the tag that deployments follow. Not an error:
+    # exit 3, so that the caller can report "superseded" without raising an alert.
+    may_move "$floating" "$digest"
+    if [[ -n "$keep" ]]; then
+      echo "::notice::not moving $IMAGE:$floating to $digest: $keep (ALLOW_ROLLBACK=1 overrides)"
       exit 3
-    }
-    # Never move a floating tag backwards. Re-running an old run's release job,
-    # an old commit's build, or a release approved out of order would otherwise
-    # put an older (validly signed) image back under the tag deployments follow.
-    tagged "$floating"
-    if [[ -n "$current" && "$current" != "$digest" && "${ALLOW_ROLLBACK:-0}" != 1 ]]; then
-      compare_commits "$current" "$digest"
-      if [[ $order == earlier ]]; then superseded "it points at a build of a later commit ($current)"; fi
-      if [[ $order == same ]]; then
-        verify "$current" "$tmp/current" >&2 || die "could not verify $current, which $IMAGE:$floating points at, to compare the two scans"
-        new_time=$(scanned new)
-        current_time=$(scanned current)
-        if (( new_time <= current_time )); then
-          superseded "it was scanned $(date -u -d "@$new_time" +%FT%TZ), the current $current $(date -u -d "@$current_time" +%FT%TZ)"
-        fi
-      fi
     fi
     move "$digest" "$floating"
     out "tags=$floating"

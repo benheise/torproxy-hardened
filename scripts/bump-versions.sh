@@ -134,6 +134,7 @@ gh_latest() { # owner/repo -> newest vX.Y.Z tag without the v
   done
   sed -n 's#.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' <<<"$tags" | sort -V | tail -n 1
 }
+json_latest() { fetch "$1" | jq -r "$2" || true; }   # URL FILTER
 # First match only. sed -n 1p (not head -1) reads all of its input, so the
 # first sed never gets SIGPIPE, which pipefail would turn into a failure.
 pin() { sed -n "$2" "$1" | sed -n 1p; }
@@ -146,8 +147,8 @@ tools=(
   "actionlint|$(pin "$workflow" 's/.*ACTIONLINT_VERSION: v\([0-9.]*\).*/\1/p')|$(gh_latest rhysd/actionlint)"
   "buildkit|$(pin "$workflow" 's/.*BUILDKIT_IMAGE: .*buildkit:v\([0-9.]*\)@.*/\1/p')|$(gh_latest moby/buildkit)"
   "distribution|$(pin "$workflow" 's/.*REGISTRY_IMAGE: .*distribution:\([0-9.]*\)@.*/\1/p')|$(gh_latest distribution/distribution)"
-  "zizmor|$(pin "$workflow" 's/.*ZIZMOR_VERSION: \([0-9.]*\).*/\1/p')|$(fetch https://pypi.org/pypi/zizmor/json | jq -r .info.version)"
-  "govulncheck|$(current GOVULNCHECK_VERSION | tr -d v)|$(fetch https://proxy.golang.org/golang.org/x/vuln/@latest | jq -r .Version | tr -d v)"
+  "zizmor|$(pin "$workflow" 's/.*ZIZMOR_VERSION: \([0-9.]*\).*/\1/p')|$(json_latest https://pypi.org/pypi/zizmor/json .info.version)"
+  "govulncheck|$(current GOVULNCHECK_VERSION | tr -d v)|$(json_latest https://proxy.golang.org/golang.org/x/vuln/@latest '.Version | ltrimstr("v")')"
 )
 echo
 printf '%-26s %-40s %s\n' tool pinned latest
