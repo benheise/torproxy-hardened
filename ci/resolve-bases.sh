@@ -18,6 +18,7 @@
 #   - the image is recent: a registry that keeps serving an old, validly
 #     signed :latest would otherwise freeze the build on stale packages.
 #     Older than BASE_WARN_DAYS (14) warns; older than BASE_MAX_DAYS (60) fails.
+#     The oldest of its platform images counts.
 #
 # Env: COSIGN (default: cosign), CHAINGUARD_IDENTITY (default below),
 #      BASE_WARN_DAYS, BASE_MAX_DAYS.
@@ -37,8 +38,8 @@ trap 'rm -rf "$tmp"' EXIT
 
 die() { echo "resolve-bases.sh: $*" >&2; exit 1; }
 
-args=()
-for name in RUST_IMAGE GO_IMAGE WOLFI_BASE RUNTIME_BASE; do
+resolve() { # NAME: check that base image and write its line to $tmp/NAME
+  local name=$1 ref digest repo pinned out created age
   ref=$(sed -n "s/^ARG $name=//p" "$root/Dockerfile")
   [[ -n "$ref" ]] || die "no ARG $name default in the Dockerfile"
   [[ "$ref" == cgr.dev/chainguard/* ]] || die "$name=$ref is not a cgr.dev/chainguard image"
@@ -47,8 +48,8 @@ for name in RUST_IMAGE GO_IMAGE WOLFI_BASE RUNTIME_BASE; do
   repo=${ref%:*}
   pinned="$repo@$digest"
   if ! out=$("$cosign" verify --certificate-identity "$identity" \
-      --certificate-oidc-issuer "$issuer" "$pinned" 2>"$tmp/err"); then
-    cat "$tmp/err" >&2
+      --certificate-oidc-issuer "$issuer" "$pinned" 2>"$tmp/$name.err"); then
+    cat "$tmp/$name.err" >&2
     die "signature verification failed for $pinned"
   fi
   # At least one verified signature must be for this repository and digest.
@@ -64,17 +65,24 @@ for name in RUST_IMAGE GO_IMAGE WOLFI_BASE RUNTIME_BASE; do
     die "$pinned is signed by Chainguard, but not as $repo (claims: $(jq -c '[.[].critical.identity."docker-reference"] | unique' <<<"$out"))"
   fi
   created=$(docker buildx imagetools inspect "$pinned" --format '{{json .Image}}' \
-    | jq -r '[.. | objects | .created? // empty] | max // empty')
+    | jq -r '[if has("created") then . else .[] end | .created] | min // empty')
   [[ -n "$created" ]] || die "no creation time for $pinned"
   age=$(( ($(date -u +%s) - $(date -u -d "$created" +%s)) / 86400 ))
   if (( age > max_days )); then
     die "$pinned was built $age days ago (limit $max_days): the registry may be serving a stale $ref"
   elif (( age > warn_days )); then
-    echo "::warning::$ref is $age days old (built $created)"
+    echo "::warning::$ref is $age days old (built $created)" >&2   # stdout is the build arguments
   fi
   echo "resolve-bases.sh: $ref -> $pinned (signed by Chainguard as $repo; built ${created%%T*}, $age days ago)" >&2
-  args+=("$name=$pinned")
-done
+  echo "$name=$pinned" > "$tmp/$name"
+}
+
+names=(RUST_IMAGE GO_IMAGE WOLFI_BASE RUNTIME_BASE)
+pids=() failed=0
+for name in "${names[@]}"; do resolve "$name" & pids+=("$!"); done
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+(( ! failed )) || exit 1
+mapfile -t args < <(cd "$tmp" && cat "${names[@]}")
 
 case $mode in
   lines) printf '%s\n' "${args[@]}" ;;

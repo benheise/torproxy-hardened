@@ -10,6 +10,9 @@
 # repository's own owner is not necessarily watching it: an unassigned issue
 # from a bot can sit there unseen.
 #
+# Only issues that the workflows opened count (author github-actions[bot]): on a
+# public repository anyone can open an issue with the same title.
+#
 # Env: GH_TOKEN, GH_REPO (owner/repo), OWNER (login to assign and mention;
 # default: the repository owner). Needs gh and the `issues: write` permission.
 set -euo pipefail
@@ -21,7 +24,7 @@ owner=${OWNER:-${GH_REPO%%/*}}
 
 # Exact-title match among open issues (the search API matches loosely).
 num=$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" \
-  --jq '.[] | select(.pull_request == null) | [.number, .title] | @tsv' \
+  --jq '.[] | select(.pull_request == null and .user.login == "github-actions[bot]") | [.number, .title] | @tsv' \
   | awk -F'\t' -v t="$title" '$2 == t { print $1 }' | sed -n 1p)
 
 case $cmd in

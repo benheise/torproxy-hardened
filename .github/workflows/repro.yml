@@ -31,11 +31,17 @@ on:
 
 permissions: {}
 
+# Named, because only then a failure in the middle of a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
 env:
+  # The one that build.yml uses; ci/test-ci.sh compares the two.
   BUILDKIT_IMAGE: mirror.gcr.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
 jobs:
